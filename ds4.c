@@ -61948,6 +61948,9 @@ struct ds4_session {
     float *qwen4_verify_logits;
     uint64_t qwen4_spec_cycles;
     uint64_t qwen4_spec_accepted;
+    uint64_t qwen4_spec_accepted2;     /* verify cycles that also took the second draft */
+    uint64_t qwen4_spec_plain;         /* one-token cycles on the speculative path */
+    uint64_t qwen4_spec_parent_miss;   /* of those, draft dropped: the token is not its parent */
 #endif
     uint32_t glm_dense_cache_len;
     /* GLM MTP speculative state.  parent is the token that conditioned the
@@ -75462,9 +75465,12 @@ void ds4_session_free(ds4_session *s) {
 #ifdef DS4_HAS_QWEN4_GPU
         if (ds4_session_is_qwen4(s)) {
             if (s->engine && s->engine->glm_mtp_timing && s->qwen4_spec_cycles) {
-                fprintf(stderr, "ds4: Qwen3.8 mtp: %" PRIu64 " verify cycles, %" PRIu64 " drafts accepted (%.1f%%)\n",
+                fprintf(stderr, "ds4: Qwen3.8 mtp: %" PRIu64 " verify cycles, %" PRIu64 " drafts accepted (%.1f%%), "
+                        "%" PRIu64 " second drafts accepted, %" PRIu64 " plain cycles (%" PRIu64
+                        " after a token that was not the draft parent)\n",
                         s->qwen4_spec_cycles, s->qwen4_spec_accepted,
-                        100.0 * (double)s->qwen4_spec_accepted / (double)s->qwen4_spec_cycles);
+                        100.0 * (double)s->qwen4_spec_accepted / (double)s->qwen4_spec_cycles,
+                        s->qwen4_spec_accepted2, s->qwen4_spec_plain, s->qwen4_spec_parent_miss);
             }
             free(s->qwen4_verify_logits);
             if (s->qwen4_slot >= 0 && s->engine) {
@@ -76288,7 +76294,8 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     const uint32_t V = DS4_N_VOCAB;
     const int depth = (exact_sampling && temperature > 0.0f) || getenv("DS4_QWEN4_NO_MTP_BATCH") != NULL
         ? 2 : qwen4_spec_depth(s);
-    if (s->glm_mtp_have && first_token != s->glm_mtp_parent) s->glm_mtp_have = 0;
+    const bool parent_miss = s->glm_mtp_have && first_token != s->glm_mtp_parent;
+    if (parent_miss) s->glm_mtp_have = 0;
     if (depth == 3 && s->glm_mtp_have && s->glm_mtp_have2 && !g->snap2_ple_hist &&
         accepted_cap >= 3 && pos + 3u <= g->ctx_cap && g->cap_tokens >= 3u) {
         (void)qwen4_graph_ensure_snap2(g);
@@ -76302,6 +76309,8 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         const int rc = ds4_session_eval_internal(s, first_token, false, err, errlen);
         s->glm_spec_inside = 0;
         if (rc != 0) return -1;
+        s->qwen4_spec_plain++;
+        if (parent_miss) s->qwen4_spec_parent_miss++;
         const int parent = qwen4_spec_target_argmax(s, s->logits,
                                                     ignore_eos, think_mode);
         int draft = -1;
@@ -76442,6 +76451,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
             }
         }
         s->qwen4_spec_accepted++;
+        if (deep) s->qwen4_spec_accepted2++;
         accepted[0] = first_token;
         accepted[1] = d;
         if (deep) accepted[2] = d2;
