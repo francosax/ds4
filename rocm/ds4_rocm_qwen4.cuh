@@ -752,10 +752,32 @@ __global__ void expert_tiles(unsigned *prefix, const int *counts, unsigned NE, u
  * operands as the production Qwen half-tile oracle, with FP32 accumulation. */
 typedef _Float16 __attribute__((ext_vector_type(16))) half16;
 typedef float __attribute__((ext_vector_type(8))) float8;
+typedef _Float16 __attribute__((ext_vector_type(8))) half8;
+
+/* Routed expert activations rounded to F16 once per launch: every row group
+ * of a tile reads the same tokens, so the tile kernels load them as packed
+ * halves instead of converting each value again. */
+__global__ void expert_x_half(__half *out, const float *x, uint64_t n) {
+    const uint64_t i0 = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    #pragma unroll
+    for (unsigned j = 0; j < 8; j++)
+        if (i0 + j < n) ((_Float16 *)out)[i0 + j] = (_Float16)x[i0 + j];
+}
+
+/* Source of one 8-wide run of a tile's activations: the list entry is
+ * resolved once per block, not once per K step. Empty items read row 0 and
+ * are zeroed by the caller. */
+static __device__ __forceinline__ const _Float16 *expert_x_run(const __half *xh,
+        const int *lists, unsigned e, unsigned cap, unsigned item, unsigned count,
+        unsigned NS, unsigned NO, unsigned K, unsigned kg, bool down) {
+    const unsigned pair = item < count ? (unsigned)lists[(uint64_t)e * cap + item] : 0;
+    const uint64_t row = down ? (uint64_t)(pair / NS) * NO + pair % NS : pair / NS;
+    return (const _Float16 *)xh + row * K + kg * 8;
+}
 
 template<unsigned TYPE, bool DOWN, unsigned NT, unsigned NR = 64, unsigned WAVES = 8>
 __launch_bounds__(WAVES * 32)
-__global__ void matrix_half_tile(float *out, const float *x, const char *w0, const char *w1,
+__global__ void matrix_half_tile(float *out, const __half *xh, const char *w0, const char *w1,
         const int *lists, const int *counts, const unsigned *tiles, unsigned NE,
         unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, uint64_t rb) {
     static_assert(NR % 16 == 0 && WAVES % (NR / 16) == 0 &&
@@ -779,6 +801,17 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
         __syncthreads();
     }
     float8 acc[NC/16]={}, up[NC/16]={};
+    // Each thread stages NX runs of 8 consecutive activations per K step.
+    constexpr unsigned NX = NT*8/(WAVES*32);
+    static_assert(NX*WAVES*32 == NT*8, "activation runs");
+    const _Float16 *xsrc[NX];
+    bool xok[NX];
+    #pragma unroll
+    for (unsigned slot=0;slot<NX;slot++) {
+        const unsigned item=t0+(tid+slot*WAVES*32)/8;
+        xok[slot]=item<count;
+        xsrc[slot]=expert_x_run(xh,lists,e,cap,item,count,NS,NO,K,tid%8,DOWN);
+    }
     for (unsigned k0=0;k0<K;k0+=64) {
         for (unsigned i=tid*4;i<NR*64;i+=WAVES*32*4) {
             const unsigned row=r0+i/64, k=k0+i%64;
@@ -800,11 +833,12 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
                 if (!DOWN) u[i/64][i%64+j]=(_Float16)((float *)&uv)[j];
             }
         }
-        for (unsigned i=tid;i<NT*64;i+=WAVES*32) {
-            const unsigned item=t0+i/64, k=k0+i%64;
-            const unsigned pair=item<count ? lists[(uint64_t)e*cap+item] : 0;
-            const uint64_t row=DOWN ? (uint64_t)(pair/NS)*NO+pair%NS : pair/NS;
-            b[i/64][i%64]=(_Float16)(item<count && k<K ? x[row*K+k] : 0);
+        #pragma unroll
+        for (unsigned slot=0;slot<NX;slot++) {
+            half8 xv;
+            __builtin_memcpy(&xv,xsrc[slot]+k0,sizeof(xv));
+            if (!xok[slot]) xv=(half8){};
+            __builtin_memcpy(&b[(tid+slot*WAVES*32)/8][(tid%8)*8],&xv,sizeof(xv));
         }
         __syncthreads();
         #pragma unroll
@@ -843,7 +877,7 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
 /* Stage the next gate block in registers while consuming the LDS tile. */
 template<unsigned TYPE, bool DOWN, unsigned NT, unsigned NR = 64>
 __launch_bounds__(256)
-__global__ void matrix_half_tile_prefetch(float *out, const float *x, const char *w0, const char *w1,
+__global__ void matrix_half_tile_prefetch(float *out, const __half *xh, const char *w0, const char *w1,
         const int *lists, const int *counts, const unsigned *tiles, unsigned NE,
         unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, uint64_t rb) {
     const unsigned tid=threadIdx.x, wave=tid/32, lane=tid%32, lane16=lane%16;
@@ -865,10 +899,18 @@ __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char
         __syncthreads();
     }
     float8 acc[NC/16]={}, up[NC/16]={};
-    constexpr unsigned NW = NR*64/(256*4), NX = NT*64/256;
+    constexpr unsigned NW = NR*64/(256*4), NX = NT*8/256;
     half16 next_a, next_u;
-    half16 next_b[NX/16];
-    static_assert(NW == 4 && NX%16 == 0, "prefetch tile shape");
+    half8 next_b[NX];
+    static_assert(NW == 4 && NX*256 == NT*8, "prefetch tile shape");
+    const _Float16 *xsrc[NX];
+    bool xok[NX];
+    #pragma unroll
+    for (unsigned slot=0;slot<NX;slot++) {
+        const unsigned item=t0+(tid+slot*256)/8;
+        xok[slot]=item<count;
+        xsrc[slot]=expert_x_run(xh,lists,e,cap,item,count,NS,NO,K,tid%8,DOWN);
+    }
     // Bootstrap iteration stores the first block. Later iterations prefetch
     // the next block into registers while WMMA consumes the shared tile.
     for (unsigned step=0;step<=K;step+=64) {
@@ -898,11 +940,8 @@ __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char
         }
         #pragma unroll
         for (unsigned slot=0;slot<NX;slot++) {
-            const unsigned i=tid+slot*256;
-            const unsigned item=t0+i/64, k=k0+i%64;
-            const unsigned pair=item<count ? lists[(uint64_t)e*cap+item] : 0;
-            const uint64_t row=DOWN ? (uint64_t)(pair/NS)*NO+pair%NS : pair/NS;
-            next_b[slot/16][slot%16]=(_Float16)(item<count && k<K ? x[row*K+k] : 0);
+            __builtin_memcpy(&next_b[slot],xsrc[slot]+k0,sizeof(half8));
+            if (!xok[slot]) next_b[slot]=(half8){};
         }
         }
         if (step) {
@@ -936,10 +975,8 @@ __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char
                 }
             }
             #pragma unroll
-            for (unsigned slot=0;slot<NX;slot++) {
-                const unsigned i=tid+slot*256;
-                b[i/64][i%64]=next_b[slot/16][slot%16];
-            }
+            for (unsigned slot=0;slot<NX;slot++)
+                __builtin_memcpy(&b[(tid+slot*256)/8][(tid%8)*8],&next_b[slot],sizeof(half8));
         }
         __syncthreads();
     }
@@ -962,7 +999,17 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
         unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, bool down) {
     const dim3 grid((M + 15) / 16, lists ? NE : 1, std::min(8u, (T + 15) / 16));
     const uint64_t rb = expert_row_bytes(type, K);
-        if (ds4_rocm_is_gfx1151() && lists && !g_quality_mode && (type == 16 || type == 10 || type == 12 || type == 39)) {
+        if (ds4_rocm_is_gfx1151() && lists && !g_quality_mode && !(K % 64) &&
+                (type == 16 || type == 10 || type == 12 || type == 39)) {
+            // One scratch block: the tile prefix table, then the activations
+            // as F16 (the tile kernels read whole 64-wide K steps of them).
+            const uint64_t tiles_bytes = (((uint64_t)NE+1)*4+63)/64*64;
+            const uint64_t xn = (uint64_t)T*(down ? NO : 1)*K;
+            unsigned *tiles = (unsigned *)cuda_tmp_alloc(tiles_bytes+xn*sizeof(__half),"Qwen expert tiles");
+            if (!tiles || (xn+2047)/2048 > INT_MAX) return 0;
+            const __half *xh = (const __half *)((const char *)tiles+tiles_bytes);
+            expert_x_half<<<(unsigned)((xn+2047)/2048),256,0,0>>>((__half *)xh,x,xn);
+            if (!launched()) return 0;
             // Keep bulk Q2 prefetch and wide down tiles; group the remaining
             // matrix work by actual expert occupancy instead of padding every
             // expert to the same tile width.
@@ -976,8 +1023,6 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
                     pass == 1 ? 16 : pass == 2 ? 64 : 128;
                 const unsigned hi = !grouped || pass + 1 == passes ? UINT_MAX :
                     pass == 0 ? 16 : pass == 1 ? 64 : 128;
-                unsigned *tiles = (unsigned *)cuda_tmp_alloc(((uint64_t)NE+1)*4,"Qwen expert tiles");
-                if (!tiles) return 0;
                 if (grouped) expert_tiles_range<<<1,1,0,0>>>(tiles,counts,NE,nt,lo,hi);
                 else expert_tiles<<<1,1,0,0>>>(tiles,counts,NE,nt);
                 if (!launched()) return 0;
@@ -990,12 +1035,12 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
                 // Busy Q4 experts use the prefetched tile from 2K onward,
                 // including the 128-token occupancy group below 7K.
 #define QWEN_HALF(TYPE, DOWN) \
-                if (DOWN && T >= 2048) matrix_half_tile<TYPE,DOWN,32,128><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
-                else if (nt == 128 && (TYPE == 16 || (TYPE == 12 && T >= 2048)) && !DOWN && !(K%64)) matrix_half_tile_prefetch<TYPE,DOWN,128,64><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
-                else if (nt == 128) matrix_half_tile<TYPE,DOWN,128,64><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
-                else if (nt == 64) matrix_half_tile<TYPE,DOWN,64,((!DOWN || TYPE == 10 || TYPE == 16) ? 64 : 128)><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
-                else if (nt == 16) matrix_half_tile<TYPE,DOWN,16,64,4><<<blocks,128,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
-                else matrix_half_tile<TYPE,DOWN,32><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb)
+                if (DOWN && T >= 2048) matrix_half_tile<TYPE,DOWN,32,128><<<blocks,256,0,0>>>(out,xh,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
+                else if (nt == 128 && (TYPE == 16 || (TYPE == 12 && T >= 2048)) && !DOWN && !(K%64)) matrix_half_tile_prefetch<TYPE,DOWN,128,64><<<blocks,256,0,0>>>(out,xh,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
+                else if (nt == 128) matrix_half_tile<TYPE,DOWN,128,64><<<blocks,256,0,0>>>(out,xh,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
+                else if (nt == 64) matrix_half_tile<TYPE,DOWN,64,((!DOWN || TYPE == 10 || TYPE == 16) ? 64 : 128)><<<blocks,256,0,0>>>(out,xh,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
+                else if (nt == 16) matrix_half_tile<TYPE,DOWN,16,64,4><<<blocks,128,0,0>>>(out,xh,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
+                else matrix_half_tile<TYPE,DOWN,32><<<blocks,256,0,0>>>(out,xh,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb)
 #define QWEN_HALF_TYPE(TYPE) case TYPE: if (down) { QWEN_HALF(TYPE,true); } else { QWEN_HALF(TYPE,false); } break
                 switch (type) { QWEN_HALF_TYPE(16); QWEN_HALF_TYPE(10); QWEN_HALF_TYPE(12); QWEN_HALF_TYPE(39); }
 #undef QWEN_HALF_TYPE
