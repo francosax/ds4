@@ -618,6 +618,150 @@ __global__ void moe_mv_reuse(float*out,const float*x,const int*selected,const ch
  }
 }
 
+/* Single-token routed experts on gfx1151. moe_mv gives every lane four values
+ * per step, so a wave issues six small dependent loads per four weights and
+ * the kernel is bound by load latency, not by bytes. Here a lane owns a whole
+ * run of the quantized layout per step, loaded with one header read, and the
+ * Q8_0 shared expert reads four bytes per lane like matvec_q8. The element
+ * order inside a row differs from moe_mv, so sums differ in the last bits. */
+__device__ __forceinline__ float moe_q8_part(const char *row, unsigned i, float4 v) {
+    const char *b = row + (i / 32) * 34;
+    const uint16_t *q = (const uint16_t *)(b + 2 + i % 32);
+    const unsigned q01 = q[0], q23 = q[1];
+    float part = (float)(int8_t)q01 * v.x;
+    part += (float)(int8_t)(q01 >> 8) * v.y;
+    part += (float)(int8_t)q23 * v.z;
+    part += (float)(int8_t)(q23 >> 8) * v.w;
+    return part * __half2float(*(const __half *)b);
+}
+
+/* IQ2_XXS gate and up: a lane takes 16 consecutive values (half of a 32-value
+ * group: one 8-byte header, two grid entries, four float4 of x) per step. */
+__global__ void moe_mv_one_iq2(float *out, const float *x, const int *selected,
+        const char *w0, const char *w1, const char *sh0, const char *sh1,
+        unsigned NE, unsigned NS, unsigned K, unsigned M, uint64_t rb, uint64_t srb) {
+    const unsigned lane = threadIdx.x & 31, slot = blockIdx.y;
+    const unsigned row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    __shared__ uint64_t grid_table[256];
+    __shared__ uint8_t sign_table[128];
+    if (slot != NS) {
+        for (unsigned i = threadIdx.x; i < 256; i += blockDim.x) grid_table[i] = cuda_iq2xxs_grid[i];
+        for (unsigned i = threadIdx.x; i < 128; i += blockDim.x) sign_table[i] = cuda_ksigns_iq2xs[i];
+        __syncthreads();
+    }
+    if (row >= M) return;
+    float a = 0, b = 0;
+    if (slot == NS) {
+        for (unsigned i = lane * 4; i < K; i += 128) {
+            const float4 v = *(const float4 *)(x + i);
+            a += moe_q8_part(sh0 + (uint64_t)row * srb, i, v);
+            b += moe_q8_part(sh1 + (uint64_t)row * srb, i, v);
+        }
+    } else {
+        const int e = selected[slot];
+        if (e >= 0 && (unsigned)e < NE) {
+            const uint64_t off = ((uint64_t)e * M + row) * rb;
+            for (unsigned i = lane * 16; i < K; i += 512) {
+                float4 xv[4];
+                #pragma unroll
+                for (unsigned q = 0; q < 4; q++) xv[q] = *(const float4 *)(x + i + q * 4);
+                uint64_t h[2];
+                float scale[2];
+                #pragma unroll
+                for (unsigned m = 0; m < 2; m++) {
+                    const cuda_block_iq2_xxs *blk = (const cuda_block_iq2_xxs *)((m ? w1 : w0) + off) + i / 256;
+                    __builtin_memcpy(&h[m], blk->qs + ((i % 256) / 32) * 4, 8);
+                    scale[m] = qwen_f16_to_f32(blk->d) * (.5f + ((unsigned)(h[m] >> 32) >> 28)) * .25f;
+                }
+                const unsigned sub0 = (i % 32) / 8;
+                uint64_t grid[2][2];
+                unsigned signs[2][2];
+                #pragma unroll
+                for (unsigned m = 0; m < 2; m++) {
+                    #pragma unroll
+                    for (unsigned g = 0; g < 2; g++) {
+                        grid[m][g] = grid_table[((unsigned)h[m] >> (8 * (sub0 + g))) & 255];
+                        signs[m][g] = sign_table[((unsigned)(h[m] >> 32) >> (7 * (sub0 + g))) & 127];
+                    }
+                }
+                #pragma unroll
+                for (unsigned q = 0; q < 4; q++) {
+                    #pragma unroll
+                    for (unsigned m = 0; m < 2; m++) {
+                        /* Same xor-add sign expansion as value4<16>. */
+                        const unsigned offset = (q & 1) * 4;
+                        const unsigned bits = (((signs[m][q / 2] >> offset) & 15) * 0x00204081u) & 0x01010101u;
+                        const unsigned packed = (((unsigned)(grid[m][q / 2] >> (8 * offset))) ^ (bits * 255u)) + bits;
+                        float part = (float)(int8_t)packed * xv[q].x;
+                        part += (float)(int8_t)(packed >> 8) * xv[q].y;
+                        part += (float)(int8_t)(packed >> 16) * xv[q].z;
+                        part += (float)(int8_t)(packed >> 24) * xv[q].w;
+                        if (m) b += part * scale[1]; else a += part * scale[0];
+                    }
+                }
+            }
+        }
+    }
+    a = sum(a); b = sum(b);
+    if (!lane) out[(uint64_t)slot * M + row] = silu(a) * b;
+}
+
+/* Q2_K down: a wave owns four rows. One u32 of qs holds 16 values (bytes
+ * k..k+3 of a 128-value half, four 2-bit fields each); four rows of K values
+ * are K/4 such units and every lane takes K/128 of them. */
+__global__ void moe_mv_one_q2k(float *out, const float *x, const int *selected,
+        const char *w0, const char *sh0,
+        unsigned NE, unsigned NS, unsigned K, unsigned M, uint64_t rb, uint64_t srb) {
+    const unsigned lane = threadIdx.x & 31, slot = blockIdx.y;
+    const unsigned row0 = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 4;
+    if (row0 >= M) return;
+    const float *xt = x + (uint64_t)slot * K;
+    float a[4] = {};
+    if (slot == NS) {
+        for (unsigned i = lane * 4; i < K; i += 128) {
+            const float4 v = *(const float4 *)(xt + i);
+            #pragma unroll
+            for (unsigned j = 0; j < 4; j++) if (row0 + j < M) a[j] += moe_q8_part(sh0 + (uint64_t)(row0 + j) * srb, i, v);
+        }
+    } else {
+        const int e = selected[slot];
+        if (e >= 0 && (unsigned)e < NE) {
+            const char *r0 = w0 + ((uint64_t)e * M + row0) * rb;
+            const unsigned units = K / 16;
+            for (unsigned u = lane; u < 4 * units; u += 32) {
+                const unsigned r = u / units, unit = u % units;
+                if (row0 + r >= M) continue;
+                const unsigned half = unit / 8, k = (unit % 8) * 4;
+                const cuda_block_q2_K *blk = (const cuda_block_q2_K *)(r0 + r * rb) + half / 2;
+                uint64_t sc8;
+                unsigned dd, qs;
+                __builtin_memcpy(&sc8, blk->scales + (half & 1) * 8, 8);
+                __builtin_memcpy(&dd, &blk->d, 4);
+                __builtin_memcpy(&qs, blk->qs + (half & 1) * 32 + k, 4);
+                const float d = qwen_f16_to_f32((uint16_t)dd), dm = qwen_f16_to_f32((uint16_t)(dd >> 16));
+                float acc = 0;
+                #pragma unroll
+                for (unsigned f = 0; f < 4; f++) {
+                    const unsigned sc = (unsigned)(sc8 >> (8 * (2 * f + k / 16))) & 255;
+                    const float scale = d * (sc & 15), offset = dm * (sc >> 4);
+                    const float4 xv = *(const float4 *)(xt + half * 128 + f * 32 + k);
+                    acc += (scale * ((qs >> (2 * f)) & 3) - offset) * xv.x;
+                    acc += (scale * ((qs >> (8 + 2 * f)) & 3) - offset) * xv.y;
+                    acc += (scale * ((qs >> (16 + 2 * f)) & 3) - offset) * xv.z;
+                    acc += (scale * ((qs >> (24 + 2 * f)) & 3) - offset) * xv.w;
+                }
+                #pragma unroll
+                for (unsigned j = 0; j < 4; j++) a[j] += r == j ? acc : 0.0f;
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned j = 0; j < 4; j++) if (row0 + j < M) {
+        const float v = sum(a[j]);
+        if (!lane) out[(uint64_t)slot * M + row0 + j] = v;
+    }
+}
+
 static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         const char *w0, const char *w1, const char *s0, const char *s1,
         unsigned type, unsigned st, unsigned NE, unsigned T, unsigned NS, unsigned K, unsigned M, bool down) {
@@ -633,6 +777,18 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
             const dim3 grouped((M+1)/2,(NS+1)*T);
             if (type == 10) moe_mv_reuse<10,true,2,2><<<grouped,32,0,0>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb,T);
             else moe_mv_reuse<39,true,2,1><<<grouped,32,0,0>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb,T);
+            return launched();
+        }
+    }
+    /* DS4_QWEN4_MOE_T1_GENERIC=1 keeps the generic rows (A/B and bisection). */
+    static const bool one_generic = getenv("DS4_QWEN4_MOE_T1_GENERIC") != NULL;
+    if (ds4_rocm_is_gfx1151() && T == 1 && st == 8 && !((uintptr_t)x&15) && !(K % 128) && !one_generic) {
+        if (!down && type == 16 && !(K % 512)) {
+            moe_mv_one_iq2<<<dim3((M+3)/4,NS+1),128,0,0>>>(out,x,sel,w0,w1,s0,s1,NE,NS,K,M,rb,srb);
+            return launched();
+        }
+        if (down && type == 10) {
+            moe_mv_one_q2k<<<dim3((M+15)/16,NS+1),128,0,0>>>(out,x,sel,w0,s0,NE,NS,K,M,rb,srb);
             return launched();
         }
     }
