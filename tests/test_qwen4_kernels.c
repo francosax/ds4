@@ -3752,6 +3752,9 @@ int main(void) {
     test_moe(&arena, 16, 10, 2560, 640, 2, 12u);
     test_moe_types(&arena, 16, 10, 2560, 640, 2, 12u, 39u);
     test_moe_types(&arena, 16, 10, 2560, 640, 1, 16u, 10u);
+    /* MTP cycles: two and three rows that share experts and the shared expert. */
+    test_moe_types(&arena, 16, 10, 2560, 640, 2, 16u, 10u);
+    test_moe_types(&arena, 16, 10, 2560, 640, 3, 16u, 10u);
     test_moe_types(&arena, 16, 10, 2560, 640, 37, 16u, 10u);
     test_moe_types(&arena, 8, 6, 256, 256, 9, 16u, 10u);
     test_moe(&arena, 16, 10, 2560, 640, 37, 12u);
