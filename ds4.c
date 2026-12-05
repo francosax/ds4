@@ -43804,6 +43804,9 @@ struct ds4_vocab {
     int im_start_id;
     int im_end_id;
     int endoftext_id;
+    /* tokenizer.ggml.pre = "qwen4": a pre-token that is itself a base
+     * vocabulary entry is emitted whole, without applying the merges. */
+    bool ignore_merges;
     str_i32_table token_to_id;
     str_i32_table merge_rank;
 };
@@ -44280,6 +44283,19 @@ static void bpe_emit_piece(const ds4_vocab *vocab, ds4_str raw_piece, token_vec 
     uint64_t encoded_len = 0;
     char *encoded = byte_encode(raw_piece, &encoded_len);
 
+    if (vocab->ignore_merges) {
+        /* tiktoken-style BPE (Qwen4): the vocabulary has words the merge list
+         * cannot build, so a whole-piece hit wins. Added tokens (from
+         * <|endoftext|> on) are never produced from text here. */
+        int token = -1;
+        if (table_get(&vocab->token_to_id, encoded, encoded_len, &token) &&
+            (vocab->endoftext_id < 0 || token < vocab->endoftext_id)) {
+            token_vec_push(out, token);
+            free(encoded);
+            return;
+        }
+    }
+
     int n_sym = 0;
     int cap_sym = 32;
     owned_str *sym = xcalloc((size_t)cap_sym, sizeof(sym[0]));
@@ -44709,7 +44725,8 @@ static qwen4_char_info qwen4_char_at(const char *s, uint64_t len, uint64_t pos) 
     return c;
 }
 
-/* Qwen3.8 pre-tokenization (tokenizer.ggml.pre = "qwen35"), the ordered
+/* Qwen3.8 and Qwen4 pre-tokenization (tokenizer.ggml.pre = "qwen35" or
+ * "qwen4"; the latter also sets vocab->ignore_merges), the ordered
  * alternation
  *   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N} |
  *    ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
@@ -44979,6 +44996,14 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
         vocab->im_start_id = vocab_lookup(vocab, "<|im_start|>");
         vocab->im_end_id = vocab_lookup(vocab, "<|im_end|>");
         vocab->endoftext_id = vocab_lookup(vocab, "<|endoftext|>");
+        /* Both share the Qwen3.5 split; "qwen4" (Qwen4-35B-A3B) adds
+         * ignore_merges. Anything else would tokenize wrongly in silence. */
+        ds4_str pre = {0};
+        if (!model_get_string(model, "tokenizer.ggml.pre", &pre) ||
+            (!ds4_streq(pre, "qwen35") && !ds4_streq(pre, "qwen4"))) {
+            ds4_die("Qwen GGUF tokenizer.ggml.pre must be qwen35 or qwen4");
+        }
+        vocab->ignore_merges = ds4_streq(pre, "qwen4");
         vocab->bos_id = -1;
         vocab->eos_id = vocab->im_end_id;
         vocab->system_id = -1;
