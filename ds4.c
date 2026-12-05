@@ -537,6 +537,7 @@ typedef enum {
     DS4_VARIANT_FLASH41 = 4,
     DS4_VARIANT_QWEN4_EXP = 5,
     DS4_VARIANT_QWEN4_MINI = 6,
+    DS4_VARIANT_QWEN4_35B = 7,
 } ds4_variant;
 
 typedef struct {
@@ -836,6 +837,48 @@ static const ds4_shape DS4_SHAPE_QWEN4_EXP = {
     .rms_eps = 1.0e-6f,
     .rope_freq_base = 10000000.0f,
     .rope_orig_ctx = 262144,
+};
+
+/* Qwen4-35B-A3B: the Qwen3.8-Flash-Next architecture at smaller sizes: 40
+ * trunk layers plus the MTP block, 16 attention heads over 2 KV heads (GQA
+ * group 8), 32 GDN value heads on 16 key heads, 256 experts with 8 routed,
+ * 512-wide expert rows and a native context of 1M tokens. */
+static const ds4_shape DS4_SHAPE_QWEN4_35B = {
+    .name = "Qwen4 35B A3B",
+    .family = DS4_MODEL_FAMILY_QWEN4_EXP,
+    .variant = DS4_VARIANT_QWEN4_35B,
+    .n_layer = 41,
+    .n_embd = 2048,
+    .n_vocab = 248320,
+    .n_head = 16,
+    .n_head_kv = 2,
+    .n_head_dim = 256,
+    .n_value_dim = 256,
+    .n_rot = 64,
+    .n_expert = 256,
+    .n_expert_used = 8,
+    .n_expert_shared = 1,
+    .n_ff_exp = 512,
+    .n_indexer_head = 4,
+    .n_indexer_head_dim = 128,
+    .n_indexer_top_k = 2048,
+    .n_hc = 4,
+    .n_hc_lowrank = 256,
+    .n_nextn_predict = 1,
+    .n_lin_k_head = 16,
+    .n_lin_v_head = 32,
+    .n_lin_head_dim = 128,
+    .n_lin_conv = 4,
+    .n_full_attn_interval = 4,
+    .n_ple_layer = 1,
+    .n_ple_ngram = 3,
+    .n_ple_heads_per_ngram = 8,
+    .n_ple_conv = 4,
+    .n_ple_head_dim = 128,
+    .ple_eos_id = 248044,
+    .rms_eps = 1.0e-6f,
+    .rope_freq_base = 10000000.0f,
+    .rope_orig_ctx = 1048576,
 };
 
 /* Synthetic test model: same structure at toy widths, real tokenizer. */
@@ -7116,8 +7159,11 @@ static void qwen4_rope_configure(uint32_t native_ctx) {
 
 static void config_validate_qwen4_model(const ds4_model *m) {
     const uint32_t n_embd = required_u32(m, "qwen4exp.embedding_length");
+    /* The width picks the profile; every other key is then checked against it below. */
     if (n_embd == DS4_SHAPE_QWEN4_EXP.n_embd) {
         g_ds4_shape = DS4_SHAPE_QWEN4_EXP;
+    } else if (n_embd == DS4_SHAPE_QWEN4_35B.n_embd) {
+        g_ds4_shape = DS4_SHAPE_QWEN4_35B;
     } else if (n_embd == DS4_SHAPE_QWEN4_MINI.n_embd) {
         g_ds4_shape = DS4_SHAPE_QWEN4_MINI;
     } else {
