@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert a Qwen3.8-Flash-Next (qwen4_exp) HF checkpoint into a DS4 GGUF.
+"""Convert a Qwen3.8-Flash-Next or Qwen4 (qwen4exp) HF checkpoint into a DS4 GGUF.
 
 Wraps llama.cpp's conversion package, so the file keeps the upstream
 `qwen4exp` schema, and adds the MTP block as the trailing blk.<n_layer>
@@ -16,6 +16,7 @@ with torch, safetensors and transformers.  The output is written to
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import re
@@ -23,11 +24,29 @@ import sys
 from pathlib import Path
 
 
+def source_repository(src: Path, given: str | None) -> str:
+    """The repository recorded in the GGUF: never guess it for a checkpoint that is not Qwen3.8."""
+    if given is None:
+        try:
+            archs = json.loads((src / "config.json").read_text()).get("architectures") or []
+        except (OSError, ValueError):
+            archs = []
+        if not archs or not all(isinstance(a, str) and a.startswith("Qwen4Exp") for a in archs):
+            sys.exit("--source-repository is required: this checkpoint is not Qwen/Qwen3.8-Flash-Next")
+        given = "Qwen/Qwen3.8-Flash-Next"
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", given):
+        sys.exit("--source-repository must be an owner/name Hugging Face id")
+    return given
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--src", required=True, help="HF checkpoint directory")
     ap.add_argument("--out", required=True, help="output GGUF path")
     ap.add_argument("--source-revision", required=True, help="pinned HF checkpoint commit SHA")
+    ap.add_argument("--source-repository", default=None,
+                    help="HF repository of the checkpoint, recorded with the n-gram table "
+                         "(default: Qwen/Qwen3.8-Flash-Next for a Qwen4Exp checkpoint, required otherwise)")
     ap.add_argument("--outtype", default="q8_0", choices=["q8_0", "f32"], help="type of the dense projections")
     ap.add_argument("--experts", default=None, choices=["q8_0", "mxfp4", "q4_k", "f32"],
                     help="routed expert type (default: follows --outtype)")
@@ -167,13 +186,14 @@ def main() -> None:
         sys.exit("Output already exists; inspect it or choose a new path")
     if not re.fullmatch('[0-9a-f]{40}', args.source_revision):
         sys.exit("--source-revision must be an immutable 40-character commit SHA")
+    repository = source_repository(Path(args.src), args.source_repository)
 
     model = DS4Qwen4ExpModel(Path(args.src), ftype, tmp, use_temp_file=False, dry_run=args.dry_run)
     model.write()
     if args.dry_run:
         return
     from qwen4_native_ngrams import repack
-    repack(tmp, Path(args.src), out, args.source_revision)
+    repack(tmp, Path(args.src), out, args.source_revision, repository)
     tmp.unlink()
     print(f"wrote {out} ({out.stat().st_size / 1e9:.2f} GB)")
 

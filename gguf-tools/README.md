@@ -345,6 +345,17 @@ python gguf-tools/qwen4_exp_convert.py --src /path/to/Qwen3.8-Flash-Next \
   --out Qwen3.8-Flash-Next-MXFP4.gguf --outtype q8_0 --experts mxfp4
 ```
 
+A checkpoint that is not Qwen3.8-Flash-Next (for example Qwen4-35B-A3B, which
+needs llama.cpp b13004 or newer and the transformers release that wrote it)
+must name its repository, recorded next to the n-gram table revision:
+
+```sh
+python gguf-tools/qwen4_exp_convert.py --src /path/to/Qwen4-35B-A3B \
+  --source-repository Qwen/Qwen4-35B-A3B \
+  --source-revision 849378c8db0d4537b7c6731738147378729d8920 \
+  --out Qwen4-35B-A3B-Q8.gguf --outtype q8_0
+```
+
 Options: `--outtype q8_0|f32` (dense projections), `--experts
 q8_0|mxfp4|q4_k|f32` (routed experts; `--experts-down` picks the 640-wide down
 projection type when the gate/up type needs 256-wide rows), `--hc-type f16|f32|q8_0`

@@ -15,6 +15,7 @@ from qwen4_pack_to_qwen4exp import Reader, kv_bytes, w_str
 
 NGRAM = 'per_layer_token_embd.weight'
 SOURCE_PREFIX = 'model.language_model.layers.1.ple.ple_embedding.'
+DEFAULT_REPOSITORY = 'Qwen/Qwen3.8-Flash-Next'
 BLOCKS = {0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20),
           8: (32, 34), 10: (256, 84), 12: (256, 144), 16: (256, 66),
           27: (1, 8), 30: (1, 2), 39: (32, 17)}
@@ -142,9 +143,11 @@ def copy_hash(src, dst, size):
     return digest.hexdigest()
 
 
-def repack(template, source, output, revision):
+def repack(template, source, output, revision, repository=DEFAULT_REPOSITORY):
     if not re.fullmatch('[0-9a-f]{40}', revision):
         raise ValueError('Source revision must be an immutable 40-character commit SHA')
+    if not re.fullmatch(r'[\w.-]+/[\w.-]+', repository):
+        raise ValueError('Source repository must be an owner/name Hugging Face id')
     pending = Path(str(output) + '.incomplete')
     if output.exists() or pending.exists():
         raise ValueError('Output already exists; choose a new path or inspect the incomplete file')
@@ -162,11 +165,13 @@ def repack(template, source, output, revision):
             try:
                 if native.kv.get('ds4.qwen4.ngram.source_revision') != revision:
                     raise ValueError('Native n-gram source revision does not match')
+                if native.kv.get('ds4.qwen4.ngram.source_repository') != repository:
+                    raise ValueError('Native n-gram source repository does not match')
             finally:
                 native.f.close()
         metadata = {k: (model.kv_types[k], v) for k, v in model.kv.items()}
         metadata['ds4.qwen4.ngram.source_revision'] = (8, revision)
-        metadata['ds4.qwen4.ngram.source_repository'] = (8, 'Qwen/Qwen3.8-Flash-Next')
+        metadata['ds4.qwen4.ngram.source_repository'] = (8, repository)
         alignment = model.kv.get('general.alignment', 32)
         if alignment < 1 or alignment & (alignment - 1):
             raise ValueError('Invalid GGUF alignment')
@@ -248,9 +253,12 @@ def main():
                         help='original HF checkpoint directory or a verified native n-gram GGUF')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--source-revision', required=True)
+    parser.add_argument('--source-repository', default=DEFAULT_REPOSITORY,
+                        help='Hugging Face repository of the checkpoint (default: %(default)s)')
     args = parser.parse_args()
     try:
-        repack(args.model, args.source, args.output, args.source_revision)
+        repack(args.model, args.source, args.output, args.source_revision,
+               args.source_repository)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, str(error)+'\n')
 

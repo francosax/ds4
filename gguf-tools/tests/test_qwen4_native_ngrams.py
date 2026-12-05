@@ -122,6 +122,22 @@ class NativeNgrams(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), second.read_bytes())
         with self.assertRaisesRegex(ValueError, 'revision'):
             pack.repack(self.model, self.output, self.root/'wrong.gguf', 'b'*40)
+        with self.assertRaisesRegex(ValueError, 'repository'):
+            pack.repack(self.model, self.output, self.root/'other.gguf', 'a'*40, 'Qwen/Qwen4-35B-A3B')
+        self.assertFalse((self.root/'other.gguf').exists())
+
+    def test_source_repository_is_recorded(self):
+        self.run_pack()
+        reader = Reader(str(self.output))
+        with reader.f:
+            self.assertEqual(reader.kv['ds4.qwen4.ngram.source_repository'], 'Qwen/Qwen3.8-Flash-Next')
+        named = self.root/'named.gguf'
+        pack.repack(self.model, self.source, named, 'a'*40, 'Qwen/Qwen4-35B-A3B')
+        reader = Reader(str(named))
+        with reader.f:
+            self.assertEqual(reader.kv['ds4.qwen4.ngram.source_repository'], 'Qwen/Qwen4-35B-A3B')
+        with self.assertRaisesRegex(ValueError, 'owner/name'):
+            pack.repack(self.model, self.source, self.root/'bad.gguf', 'a'*40, 'not a repository')
 
     def test_reject_wrong_hash_geometry(self):
         self.source_data['layer_multipliers'] = ('I64', [3], struct.pack('<3q', 11, 13, 19))
