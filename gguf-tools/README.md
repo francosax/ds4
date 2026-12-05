@@ -353,7 +353,7 @@ must name its repository, recorded next to the n-gram table revision:
 python gguf-tools/qwen4_exp_convert.py --src /path/to/Qwen4-35B-A3B \
   --source-repository Qwen/Qwen4-35B-A3B \
   --source-revision 849378c8db0d4537b7c6731738147378729d8920 \
-  --out Qwen4-35B-A3B-Q8.gguf --outtype q8_0
+  --out Qwen4-35B-A3B-Q8.gguf --outtype q8_0 --token-embd bf16
 ```
 
 Options: `--outtype q8_0|f32` (dense projections), `--experts

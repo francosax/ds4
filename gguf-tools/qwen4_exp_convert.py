@@ -5,7 +5,7 @@ Wraps llama.cpp's conversion package, so the file keeps the upstream
 `qwen4exp` schema, and adds the MTP block as the trailing blk.<n_layer>
 (nextn.* tensors plus `qwen4exp.nextn_predict_layers`); --no-mtp leaves it
 out for stock llama.cpp.  Norms, conv kernels, ssm_a, dt biases and the
-routers stay F32; the other tensor types follow the options below. N-grams
+routers and the GDN alpha/beta gates stay F32; the other tensor types follow the options below. N-grams
 retain their original BF16 bytes at the end of the file for disk-only reads.
 
 Needs a llama.cpp master checkout (--llama-cpp or $LLAMA_CPP) and a Python
@@ -56,6 +56,8 @@ def main() -> None:
                     help="hyper-connection down/up/inject type (default: f16, or f32 with --outtype f32)")
     ap.add_argument("--indexer", default=None, choices=["bf16", "f16", "q8_0", "f32"],
                     help="QSA indexer q/k projection type (default: bf16 as released, f32 with --outtype f32)")
+    ap.add_argument("--token-embd", default=None, choices=["bf16", "q8_0", "f32"],
+                    help="token embedding type (default: follows --outtype; bf16 keeps the released rows)")
     ap.add_argument("--no-mtp", action="store_true", help="drop the MTP block (stock llama.cpp compatible)")
     ap.add_argument("--llama-cpp", default=os.environ.get("LLAMA_CPP", os.path.expanduser("~/repo/llama.cpp")),
                     help="llama.cpp checkout with conversion/qwen4exp.py (default: $LLAMA_CPP or ~/repo/llama.cpp)")
@@ -83,6 +85,7 @@ def main() -> None:
     experts_down_t = type_of[args.experts_down or ("mxfp4" if args.experts == "mxfp4" else args.outtype)]
     hc_t = type_of[args.hc_type or ("f32" if all_f32 else "f16")]
     indexer_t = type_of[args.indexer or ("f32" if all_f32 else "bf16")]
+    token_embd_t = type_of[args.token_embd] if args.token_embd else None
     keep_mtp = not args.no_mtp
 
     # the upstream arch table lacks the nextn tensors; the mixin renames mtp.* onto them
@@ -96,6 +99,9 @@ def main() -> None:
         no_mtp = not keep_mtp
         supports_mtp_export = False
         _MIXER = "mtp.hyper_connection_mixer."
+        # DS4 loads the two halves of each shared-input pair (hc down/inject, qkv/gate,
+        # beta/alpha) as separate tensors; newer llama.cpp converters write them merged.
+        _SHARED_INPUT_MERGES = ()
 
         def _place_ple_shard(self, data_torch, name):
             # Leave table payloads to the bounded, byte-preserving final packer.
@@ -174,6 +180,11 @@ def main() -> None:
                 return indexer_t
             if self.match_model_tensor_name(new_name, T.FFN_GATE_INP, bid):
                 return Q.F32
+            # the GDN decay/write gates stay F32, as in the Qwen3.8 files DS4 already runs
+            if new_name.endswith((".ssm_alpha.weight", ".ssm_beta.weight")):
+                return Q.F32
+            if token_embd_t is not None and new_name == "token_embd.weight":
+                return token_embd_t
             if all_f32:
                 return Q.F32
             return super().tensor_force_quant(name, new_name, bid, n_dims)
