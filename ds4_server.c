@@ -3662,14 +3662,40 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
  * <tool_call>. The two bytes are not valid UTF-8 and are dropped from data.
  * ------------------------------------------------------------------------- */
 
+/* Length of the image placeholder the request parser left at text[0..n), or 0.
+ * The placeholder is "\036DS4_IMAGE_" + hex nonce + "\x1f". */
+static size_t qwen4_image_marker_len(const char *text, size_t n) {
+    static const char head[] = "\036" "DS4_IMAGE_";
+    const size_t head_len = sizeof(head) - 1;
+    if (n < head_len + 2 || memcmp(text, head, head_len) != 0) return 0;
+    size_t i = head_len;
+    while (i < n && i < SERVER_IMAGE_MARKER_BYTES &&
+           ((text[i] >= '0' && text[i] <= '9') || (text[i] >= 'a' && text[i] <= 'f'))) i++;
+    if (i == head_len || i >= n || text[i] != '\x1f') return 0;
+    return i + 1;
+}
+
+/* An image placeholder inside the text is not data: the reference encoder puts
+ * the vision tokens between two data segments, so the segment closes before
+ * the placeholder and a new one opens after it. */
 static void qwen4_data_n(buf *b, const char *text, size_t n) {
     if (!text || n == 0) return;
-    buf_puts(b, DS4_CHAT_DATA_OPEN);
+    bool open = false;
     for (size_t i = 0; i < n; i++) {
         if (text[i] == DS4_CHAT_DATA_OPEN[0] || text[i] == DS4_CHAT_DATA_CLOSE[0]) continue;
+        const size_t marker = text[i] == '\036' ? qwen4_image_marker_len(text + i, n - i) : 0;
+        if (marker) {
+            if (open) buf_puts(b, DS4_CHAT_DATA_CLOSE);
+            open = false;
+            buf_append(b, text + i, marker);
+            i += marker - 1;
+            continue;
+        }
+        if (!open) buf_puts(b, DS4_CHAT_DATA_OPEN);
+        open = true;
         buf_putc(b, text[i]);
     }
-    buf_puts(b, DS4_CHAT_DATA_CLOSE);
+    if (open) buf_puts(b, DS4_CHAT_DATA_CLOSE);
 }
 
 static void qwen4_data(buf *b, const char *text) {
@@ -19403,6 +19429,28 @@ static void test_qwen4_preserve_thinking_false(void) {
     chat_msgs_free(&nouser);
 }
 
+static void test_qwen4_image_placeholders(void) {
+    /* image placeholders sit between data segments, as the vision tokens do in
+     * the reference prompt; a look-alike without the terminator stays data */
+    #define QIMG "\036" "DS4_IMAGE_0123456789abcdef01234567" "\x1f"
+    chat_msgs msgs = {0};
+    qwen4_test_push(&msgs, "user", "Look " QIMG " and <think> " QIMG QIMG "end \036" "DS4_IMAGE_zz", NULL);
+    char *prompt = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN4, &msgs, NULL, NULL, DS4_THINK_NONE);
+    TEST_ASSERT(prompt && !strcmp(prompt,
+        "<|im_start|>system\n" QO "Reasoning effort is set to off." QC "<|im_end|>\n"
+        "<|im_start|>user\n" QO "Look " QC QIMG QO " and <think> " QC QIMG QIMG QO "end \036" "DS4_IMAGE_zz" QC "<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>"));
+    free(prompt);
+    chat_msgs_free(&msgs);
+    chat_msgs only = {0};
+    qwen4_test_push(&only, "user", QIMG, NULL);
+    prompt = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN4, &only, NULL, NULL, DS4_THINK_NONE);
+    TEST_ASSERT(prompt && strstr(prompt, "<|im_start|>user\n" QIMG "<|im_end|>\n") != NULL);
+    free(prompt);
+    chat_msgs_free(&only);
+    #undef QIMG
+}
+
 static void test_qwen4_checkpoint_suffixes_match_render(void) {
     /* prompt_text + checkpoint suffix must equal what the next request renders */
     request r;
@@ -23683,6 +23731,7 @@ static void ds4_server_unit_tests_run(void) {
     test_render_qwen4_chat_prompt_text();
     test_render_qwen4_history_and_tools();
     test_qwen4_preserve_thinking_false();
+    test_qwen4_image_placeholders();
     test_qwen4_checkpoint_suffixes_match_render();
     test_qwen4_reasoning_levels();
     test_qwen_thinking_visible_text_matches_render();
