@@ -1049,6 +1049,12 @@ static bool ds4_glm53_layer_is_kda(uint32_t il) {
            il % 4u != 3u;
 }
 
+/* Qwen4-35B-A3B: Qwen3.8's architecture with the Qwen4 chat protocol (an
+ * effort system turn that is always present, compact think blocks, a tool role). */
+static bool ds4_model_is_qwen4_35b(void) {
+    return g_ds4_shape.variant == DS4_VARIANT_QWEN4_35B;
+}
+
 static bool ds4_model_is_qwen4(void) {
     return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4_EXP;
 }
@@ -45110,6 +45116,8 @@ const char *ds4_deepseek41_reasoning_effort_text(ds4_think_mode mode) {
     return text;
 }
 
+static void qwen4_chat_effort_turn(const ds4_vocab *vocab, ds4_think_mode think_mode, token_vec *out);
+
 static void chat_push_think_prefix(const ds4_vocab *vocab,
                                    ds4_think_mode   think_mode,
                                    token_vec       *out) {
@@ -45125,6 +45133,10 @@ static void chat_push_think_prefix(const ds4_vocab *vocab,
             token_vec_push(out, vocab->system_id);
             bpe_tokenize_text(vocab, effort, out);
         }
+    } else if (ds4_model_is_qwen4()) {
+        /* Qwen4 opens every prompt with its effort system turn; Qwen3.8 has
+         * no prefix here (and never the DeepSeek max-effort text). */
+        if (ds4_model_is_qwen4_35b()) qwen4_chat_effort_turn(vocab, think_mode, out);
     } else if (think_mode == DS4_THINK_MAX) {
         bpe_tokenize_text(vocab, DS4_REASONING_EFFORT_MAX_PREFIX, out);
     }
@@ -45153,9 +45165,22 @@ static void qwen4_chat_close(const ds4_vocab *vocab, token_vec *out) {
     bpe_tokenize_text(vocab, "\n", out);
 }
 
+/* Qwen4: "<|im_start|>system\nReasoning effort is set to <level>.<|im_end|>\n",
+ * emitted for every level including off. */
+static void qwen4_chat_effort_turn(const ds4_vocab *vocab, ds4_think_mode think_mode, token_vec *out) {
+    qwen4_chat_open(vocab, "system", out);
+    bpe_tokenize_text(vocab, ds4_qwen4_reasoning_effort_text(think_mode), out);
+    qwen4_chat_close(vocab, out);
+}
+
 static void qwen4_chat_assistant_prefix(const ds4_vocab *vocab, ds4_think_mode think_mode, token_vec *out) {
     qwen4_chat_open(vocab, "assistant", out);
     token_vec_push(out, vocab->think_start_id);
+    if (ds4_model_is_qwen4_35b()) {
+        /* compact think block: no newline after <think>, "<think></think>" when off */
+        if (!ds4_think_mode_enabled(think_mode)) token_vec_push(out, vocab->think_end_id);
+        return;
+    }
     if (ds4_think_mode_enabled(think_mode)) {
         bpe_tokenize_text(vocab, "\n", out);
     } else {
@@ -45166,6 +45191,16 @@ static void qwen4_chat_assistant_prefix(const ds4_vocab *vocab, ds4_think_mode t
 }
 
 static void qwen4_chat_system(const ds4_vocab *vocab, const char *system, ds4_think_mode think_mode, token_vec *out) {
+    if (ds4_model_is_qwen4_35b()) {
+        /* the effort turn first, then the caller's system text as its own turn */
+        qwen4_chat_effort_turn(vocab, think_mode, out);
+        if (system && system[0]) {
+            qwen4_chat_open(vocab, "system", out);
+            bpe_tokenize_text(vocab, system, out);
+            qwen4_chat_close(vocab, out);
+        }
+        return;
+    }
     const char *instruction = ds4_qwen4_reasoning_effort_text(think_mode);
     const bool have_system = system && system[0];
     if (!instruction && !have_system) return;
@@ -45382,7 +45417,12 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
     if (!content) content = "";
 
     if (ds4_model_is_qwen4()) {
-        if (!strcmp(role, "tool") || !strcmp(role, "function")) {
+        if (ds4_model_is_qwen4_35b() && (!strcmp(role, "tool") || !strcmp(role, "function"))) {
+            /* Qwen4: tool results are their own turn, plain text plus one newline */
+            qwen4_chat_open(vocab, "tool", tokens);
+            bpe_tokenize_text(vocab, content, tokens);
+            bpe_tokenize_text(vocab, "\n", tokens);
+        } else if (!strcmp(role, "tool") || !strcmp(role, "function")) {
             qwen4_chat_open(vocab, "user", tokens);
             bpe_tokenize_text(vocab, "<tool_response>\n", tokens);
             bpe_tokenize_tool_response_text(vocab, content, tokens);
@@ -45392,6 +45432,12 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
                                !strcmp(role, "assistant") ? "assistant" : "user";
             qwen4_chat_open(vocab, name, tokens);
             if (!strcmp(name, "assistant")) {
+                /* Qwen4: every history turn carries one think block, empty if
+                 * the caller's text does not bring its own */
+                if (ds4_model_is_qwen4_35b() && strncmp(content, "<think>", 7) != 0) {
+                    token_vec_push(tokens, vocab->think_start_id);
+                    token_vec_push(tokens, vocab->think_end_id);
+                }
                 tokenize_rendered_chat_vocab(vocab, content, tokens);
             } else {
                 bpe_tokenize_text(vocab, content, tokens);
@@ -61924,6 +61970,7 @@ uint32_t ds4_think_max_min_context(void) {
 
 ds4_think_mode ds4_think_mode_for_context(ds4_think_mode mode, int ctx_size) {
     if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41 &&
+        !ds4_model_is_qwen4() &&      /* Qwen max effort has no context requirement */
         mode == DS4_THINK_MAX && (uint32_t)(ctx_size > 0 ? ctx_size : 0) < DS4_THINK_MAX_MIN_CONTEXT) {
         return DS4_THINK_HIGH;
     }
@@ -74077,8 +74124,25 @@ bool ds4_engine_is_qwen4(ds4_engine *e) {
     return ds4_model_is_qwen4();
 }
 
-/* The official template's default effort is xhigh; medium adds no text. */
+bool ds4_engine_is_qwen4_35b(ds4_engine *e) {
+    (void)e;
+    return ds4_model_is_qwen4_35b();
+}
+
+/* Qwen3.8: the official template's default effort is xhigh; medium adds no text.
+ * Qwen4-35B-A3B: always one of xhigh, high (the default), low, off; it has no
+ * medium, which maps to high. */
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode) {
+    if (ds4_model_is_qwen4_35b()) {
+        switch (mode) {
+        case DS4_THINK_MAX:    return "Reasoning effort is set to xhigh.";
+        case DS4_THINK_HIGH:
+        case DS4_THINK_MEDIUM: return "Reasoning effort is set to high.";
+        case DS4_THINK_LOW:    return "Reasoning effort is set to low.";
+        case DS4_THINK_NONE:   return "Reasoning effort is set to off.";
+        }
+        return "Reasoning effort is set to high.";
+    }
     switch (mode) {
     case DS4_THINK_HIGH:
     case DS4_THINK_MAX:  return DS4_QWEN4_REASONING_XHIGH;
@@ -74369,12 +74433,14 @@ int ds4_chat_append_multimodal_message(
         }
         const int old_len = tokens->len;
         ds4_vocab *vocab = &e->vocab;
-        qwen4_chat_open(vocab, "user", tokens);
-        if (tool) bpe_tokenize_text(vocab, "<tool_response>\n", tokens);
+        const bool tool_turn = tool && ds4_model_is_qwen4_35b();   /* Qwen4: own role, no wrapper */
+        const bool tool_wrap = tool && !tool_turn;
+        qwen4_chat_open(vocab, tool_turn ? "tool" : "user", tokens);
+        if (tool_wrap) bpe_tokenize_text(vocab, "<tool_response>\n", tokens);
         size_t moved = 0;
         for (size_t i = 0; i <= image_count; i++) {
             const char *text = text_parts[i] ? text_parts[i] : "";
-            if (tool) bpe_tokenize_tool_response_text(vocab, text, tokens);
+            if (tool_wrap) bpe_tokenize_tool_response_text(vocab, text, tokens);
             else bpe_tokenize_text(vocab, text, tokens);
             if (i == image_count) break;
             if (!ds4_prompt_append_vision(e, tokens, &spans[i], &embeddings[i], error, error_cap)) {
@@ -74387,7 +74453,8 @@ int ds4_chat_append_multimodal_message(
             }
             moved++;
         }
-        if (tool) bpe_tokenize_text(vocab, "\n</tool_response>", tokens);
+        if (tool_wrap) bpe_tokenize_text(vocab, "\n</tool_response>", tokens);
+        if (tool_turn) bpe_tokenize_text(vocab, "\n", tokens);
         qwen4_chat_close(vocab, tokens);
         return 1;
     }
