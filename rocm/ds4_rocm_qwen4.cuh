@@ -1571,7 +1571,7 @@ if constexpr(TYPE == 8) {
      const uint16_t*q=(const uint16_t*)(b+2+i%32);unsigned a=q[0],c=q[1];
      wv[s][j]=make_float4(__fmul_rn((float)(int8_t)a,scales[s][j]),__fmul_rn((float)(int8_t)(a>>8),scales[s][j]),__fmul_rn((float)(int8_t)c,scales[s][j]),__fmul_rn((float)(int8_t)(c>>8),scales[s][j]));
 } else {
-     wv[s][j]=value4<1>(wr,i,NULL,NULL);
+     wv[s][j]=value4<TYPE>(wr,i,NULL,NULL);
 }
     }
    }
@@ -1667,6 +1667,11 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
         /* hyper-connection down: Qwen3.8 10240 -> 320, Qwen4-35B 8192 -> 256 */
         if (type == 1 && T == 1 && ((M == 320 && K == 10240) || (M == 256 && K == 8192))) {
             matvec_prefetch<1,1,8,true><<<M/8,256,K*sizeof(float),0>>>(out,w,x,T,K,M,stride);
+            return launched();
+        }
+        /* Qwen4-35B indexer projections (BF16, 2048 -> 128 and 512) */
+        if (type == 30 && T == 1 && K == 2048 && (M == 128 || M == 512)) {
+            matvec_prefetch<30,1,8,true><<<M/8,256,K*sizeof(float),0>>>(out,w,x,T,K,M,stride);
             return launched();
         }
         if (type == 1 && M == 4 && (K == 10240 || K == 8192)) {
