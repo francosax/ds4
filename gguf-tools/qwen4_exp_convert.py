@@ -13,8 +13,11 @@ with torch, safetensors and transformers.  The output is written to
 <out>.incomplete and renamed when complete.
 
 Q4_K experts: gguf-py releases that can read Q4_K but not write it get the
-block quantizer of gguf-tools/quants.c (make -C gguf-tools quants-shared),
-without an importance matrix.
+block quantizer of gguf-tools/quants.c (make -C gguf-tools quants-shared).
+--imatrix takes a llama-imatrix GGUF computed on the same model and weights
+the Q4_K quantization of each routed expert by its own input statistics;
+experts seen fewer than --imatrix-min-count times, and tensors the file does
+not cover (the MTP block), are quantized unweighted.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import ctypes
+import hashlib
 import json
 import logging
 import os
@@ -52,17 +56,7 @@ def native_block_quantizer(library: Path, qtype: int, block_size: int, type_size
     are independent, so they are split across threads (ctypes drops the GIL).
     """
     import numpy as np
-    if not library.is_file():
-        sys.exit(f"quantizer library not found: {library}; run make -C gguf-tools quants-shared")
-    lib = ctypes.CDLL(os.fspath(library.resolve()))
-    lib.ds4q_can_quantize.argtypes = [ctypes.c_int]
-    lib.ds4q_can_quantize.restype = ctypes.c_bool
-    lib.ds4q_row_size.argtypes = [ctypes.c_int, ctypes.c_int64]
-    lib.ds4q_row_size.restype = ctypes.c_size_t
-    lib.ds4q_quantize_chunk.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_void_p,
-                                        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
-                                        ctypes.POINTER(ctypes.c_float)]
-    lib.ds4q_quantize_chunk.restype = ctypes.c_size_t
+    lib = _bind_quantizer(library)
     if not lib.ds4q_can_quantize(qtype) or lib.ds4q_row_size(qtype, block_size) != type_size:
         sys.exit(f"{library} does not quantize GGML type {qtype} in {type_size}-byte blocks")
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, threads))
@@ -86,6 +80,94 @@ def native_block_quantizer(library: Path, qtype: int, block_size: int, type_size
         return out
 
     return quantize_blocks
+
+
+def _bind_quantizer(library: Path):
+    if not library.is_file():
+        sys.exit(f"quantizer library not found: {library}; run make -C gguf-tools quants-shared")
+    lib = ctypes.CDLL(os.fspath(library.resolve()))
+    lib.ds4q_can_quantize.argtypes = [ctypes.c_int]
+    lib.ds4q_can_quantize.restype = ctypes.c_bool
+    lib.ds4q_row_size.argtypes = [ctypes.c_int, ctypes.c_int64]
+    lib.ds4q_row_size.restype = ctypes.c_size_t
+    lib.ds4q_quantize_chunk.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_void_p,
+                                        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                                        ctypes.POINTER(ctypes.c_float)]
+    lib.ds4q_quantize_chunk.restype = ctypes.c_size_t
+    return lib
+
+
+def load_expert_imatrix(path: Path, min_count: float):
+    """Per-expert importance from a llama-imatrix GGUF.
+
+    Returns ({tensor name: [weights or None per expert]}, sha256, counters).
+    weights = in_sum2 / count, one float32 vector over the tensor's input
+    columns; None where the expert has fewer than min_count samples.
+    """
+    import numpy as np
+    import gguf
+    reader = gguf.GGUFReader(os.fspath(path))
+    tensors = {t.name: t for t in reader.tensors}
+    table, weighted, fallback = {}, 0, 0
+    for name, sums in tensors.items():
+        if not name.endswith("_exps.weight.in_sum2"):
+            continue
+        base = name[:-len(".in_sum2")]
+        counts = tensors.get(base + ".counts")
+        if counts is None:
+            sys.exit(f"{path}: {base} has no counts tensor")
+        c = np.asarray(counts.data, dtype=np.float64).ravel()
+        v = np.asarray(sums.data, dtype=np.float64).reshape(c.size, -1)
+        if not np.all(np.isfinite(v)) or np.any(v < 0) or not np.all(np.isfinite(c)) or np.any(c < 0):
+            sys.exit(f"{path}: {base} holds negative or non-finite statistics")
+        rows = []
+        for e in range(c.size):
+            if c[e] >= max(1.0, min_count) and np.any(v[e] > 0):
+                rows.append(np.ascontiguousarray(v[e] / c[e], dtype="<f4"))
+                weighted += 1
+            else:
+                rows.append(None)
+                fallback += 1
+        table[base] = rows
+    if not table:
+        sys.exit(f"{path}: no routed-expert statistics (expected *_exps.weight.in_sum2 tensors)")
+    digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return table, digest, {"tensors": len(table), "weighted": weighted, "unweighted": fallback}
+
+
+def native_expert_quantizer(library: Path, qtype: int, block_size: int, type_size: int, threads: int):
+    """Quantize a routed-expert tensor [experts, rows, columns] with one importance vector per expert."""
+    import numpy as np
+    lib = _bind_quantizer(library)
+    if not lib.ds4q_can_quantize(qtype) or lib.ds4q_row_size(qtype, block_size) != type_size:
+        sys.exit(f"{library} does not quantize GGML type {qtype} in {type_size}-byte blocks")
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, threads))
+
+    def quantize(array, weights):
+        src = np.ascontiguousarray(array, dtype="<f4")
+        if src.ndim != 3 or src.shape[2] % block_size or len(weights) != src.shape[0]:
+            raise ValueError(f"expert tensor {src.shape} does not match {len(weights)} importance vectors")
+        if not np.all(np.isfinite(src)):
+            raise ValueError("block quantization input contains NaN or infinity")
+        n_expert, n_rows, n_cols = src.shape
+        row_bytes = n_cols // block_size * type_size
+        out = np.empty((n_expert, n_rows, row_bytes), dtype=np.uint8)
+
+        def run(e):
+            w = weights[e]
+            if w is not None and (w.shape != (n_cols,) or w.dtype != np.dtype("<f4")):
+                raise ValueError(f"importance vector of expert {e} is not {n_cols} float32 values")
+            written = lib.ds4q_quantize_chunk(
+                qtype, src[e].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                out[e].ctypes.data_as(ctypes.c_void_p), 0, n_rows, n_cols,
+                None if w is None else w.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+            if written != n_rows * row_bytes:
+                raise ValueError(f"native quantizer wrote {written} bytes for expert {e}")
+
+        list(pool.map(run, range(n_expert)))
+        return out
+
+    return quantize
 
 
 def main() -> None:
@@ -114,6 +196,10 @@ def main() -> None:
                         "libds4quants.dylib" if sys.platform == "darwin" else "libds4quants.so")),
                     help="DS4 block quantizer, used for Q4_K when gguf-py cannot write it")
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 1, help="threads of the DS4 block quantizer")
+    ap.add_argument("--imatrix", default=None,
+                    help="llama-imatrix GGUF of this model: weights the Q4_K quantization of the routed experts")
+    ap.add_argument("--imatrix-min-count", type=float, default=16.0,
+                    help="experts with fewer samples in the imatrix are quantized unweighted")
     ap.add_argument("--dry-run", action="store_true", help="plan the tensor types without writing")
     ap.add_argument("--verbose", action="store_true", help="pass --verbose to the llama.cpp converter")
     args = ap.parse_args()
@@ -125,6 +211,7 @@ def main() -> None:
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
 
+    import numpy as np
     import torch
     import gguf
     from conversion.qwen4exp import Qwen4ExpTextModel
@@ -147,6 +234,41 @@ def main() -> None:
     if Q.Q4_K in (experts_t, experts_down_t) and "quantize_blocks" not in vars(q4k):
         q4k.quantize_blocks = staticmethod(native_block_quantizer(
             Path(args.quant_library), int(Q.Q4_K), q4k.block_size, q4k.type_size, args.threads))
+
+    # Importance-weighted Q4_K for the routed experts. The base converter calls
+    # tensor_force_quant() and then gguf.quants.quantize() for the same tensor,
+    # so the name noted in the first selects the statistics used by the second.
+    imatrix, imatrix_sha, pending = {}, None, {"name": None}
+    imatrix_used = {"weighted": 0, "unweighted": 0, "tensors": 0}
+    if args.imatrix:
+        if Q.Q4_K not in (experts_t, experts_down_t):
+            sys.exit("--imatrix only applies to Q4_K experts")
+        imatrix, imatrix_sha, found = load_expert_imatrix(Path(args.imatrix), args.imatrix_min_count)
+        print(f"imatrix {args.imatrix}: {found['tensors']} expert tensors, {found['weighted']} experts weighted, "
+              f"{found['unweighted']} below {args.imatrix_min_count:g} samples", flush=True)
+        weighted_q4k = native_expert_quantizer(Path(args.quant_library), int(Q.Q4_K), q4k.block_size,
+                                               q4k.type_size, args.threads)
+        plain_quantize = gguf.quants.quantize
+
+        def quantize(data, qtype):
+            name, pending["name"] = pending["name"], None
+            rows = imatrix.get(name) if qtype == Q.Q4_K else None
+            if rows is None:
+                return plain_quantize(data, qtype)
+            if len(data.shape) != 3 or data.shape[0] != len(rows) or any(
+                    w is not None and w.size != data.shape[2] for w in rows):
+                sys.exit(f"--imatrix does not match {name}: tensor {tuple(data.shape)}, "
+                         f"{len(rows)} experts in the imatrix")
+            imatrix_used["tensors"] += 1
+            imatrix_used["weighted"] += sum(w is not None for w in rows)
+            imatrix_used["unweighted"] += sum(w is None for w in rows)
+            fn = lambda array: weighted_q4k(array, rows)
+            if isinstance(data, gguf.LazyNumpyTensor):
+                to_bytes = lambda shape: (*shape[:-1], shape[-1] // q4k.block_size * q4k.type_size)
+                return gguf.LazyNumpyTensor._wrap_fn(fn, meta_noop=(np.uint8, to_bytes))(data)
+            return fn(data)
+
+        gguf.quants.quantize = quantize
 
     # the upstream arch table lacks the nextn tensors; the mixin renames mtp.* onto them
     arch_list = gguf.MODEL_TENSORS[gguf.MODEL_ARCH.QWEN4EXP]
@@ -211,6 +333,9 @@ def main() -> None:
         def set_gguf_parameters(self):
             # the MTP block keeps its QSA indexer, so it gets the same ratio as the trunk
             writer = self.gguf_writer
+            if imatrix_sha:
+                writer.add_string("quantize.imatrix.sha256", imatrix_sha)
+                writer.add_string("quantize.imatrix.file", Path(args.imatrix).name)
             orig = writer.add_attention_compress_ratios
             ratio = self.hparams["indexer_compress_ratio"]
 
@@ -227,8 +352,10 @@ def main() -> None:
                 return Q.F32
             for key in (T.FFN_GATE_EXP, T.FFN_UP_EXP):
                 if self.match_model_tensor_name(new_name, key, bid):
+                    pending["name"] = new_name
                     return experts_t
             if self.match_model_tensor_name(new_name, T.FFN_DOWN_EXP, bid):
+                pending["name"] = new_name
                 # down_exps rows are moe_intermediate_size wide (640): no 256-block types
                 if args.experts_down or (experts_t == Q.Q4_K and self.hparams["moe_intermediate_size"] % 256 != 0):
                     return experts_down_t
@@ -261,6 +388,11 @@ def main() -> None:
 
     model = DS4Qwen4ExpModel(Path(args.src), ftype, tmp, use_temp_file=False, dry_run=args.dry_run)
     model.write()
+    if args.imatrix:
+        print(f"imatrix applied to {imatrix_used['tensors']} tensors: {imatrix_used['weighted']} experts weighted, "
+              f"{imatrix_used['unweighted']} unweighted", flush=True)
+        if not args.dry_run and imatrix_used["tensors"] == 0:
+            sys.exit("--imatrix matched no tensor of this model")
     if args.dry_run:
         return
     from qwen4_native_ngrams import repack
