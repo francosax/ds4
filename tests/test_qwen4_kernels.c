@@ -3641,8 +3641,12 @@ static void test_dense_f32_rows(arena_t *a, uint32_t in_dim, uint32_t rows, uint
         }
     }
     ds4_gpu_tensor *gx = upload(x, (uint64_t)T * in_dim), *go = upload(NULL, (uint64_t)T * rows);
+#ifdef __APPLE__
+    require_ok(ds4_gpu_matmul_f32_tensor(go, a->base, a->size, off, in_dim, rows, gx, T), "dense f32 rows projection");
+#else
     require_ok(ds4_gpu_qwen4_dense_mm_tensor(go, gx, a->base, a->size, off, 0u, T, in_dim, rows),
                "dense f32 rows projection");
+#endif
     char name[64];
     snprintf(name, sizeof(name), "dense f32 %u -> %u T=%u", in_dim, rows, T);
     check_tensor(name, go, ref, (uint64_t)T * rows, 1e-5);
