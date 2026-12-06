@@ -1123,10 +1123,11 @@ static bool parse_thinking_control_value(const char **p, bool *thinking_enabled)
     return true;
 }
 
-/* chat_template_kwargs as the Qwen3.8 model card documents them: enable_thinking
- * and reasoning_effort are applied, other keys are ignored */
+/* chat_template_kwargs as the Qwen model cards document them: enable_thinking
+ * and reasoning_effort are applied, preserve_thinking is reported to the caller
+ * (only Qwen4 acts on it; null means the default, true), other keys are ignored */
 static bool parse_chat_template_kwargs(const char **p, bool *thinking_enabled, bool *got_thinking,
-                                       ds4_think_mode *effort) {
+                                       ds4_think_mode *effort, bool *preserve_thinking) {
     json_ws(p);
     if (json_lit(p, "null")) return true;
     if (**p != '{') return json_skip_value(p);
@@ -1148,6 +1149,10 @@ static bool parse_chat_template_kwargs(const char **p, bool *thinking_enabled, b
             if (ok) *got_thinking = true;
         } else if (!strcmp(key, "reasoning_effort")) {
             ok = parse_reasoning_effort_value(p, effort);
+        } else if (!strcmp(key, "preserve_thinking")) {
+            bool preserve = true;
+            ok = json_lit(p, "null") || json_bool(p, &preserve);
+            if (ok && preserve_thinking) *preserve_thinking = preserve;
         } else {
             ok = json_skip_value(p);
         }
@@ -3940,6 +3945,30 @@ static void append_qwen4_conversation(buf *out, const chat_msgs *msgs, int start
     if (pending_assistant) append_qwen4_generation_prompt(out, think);
 }
 
+/* preserve_thinking=false, as the reference encoder normalizes it: assistant
+ * turns before the last user turn lose their reasoning (also a think block a
+ * client left at the start of the content); with no user turn all is kept. */
+static void qwen4_drop_history_reasoning(chat_msgs *msgs) {
+    int last_user = -1;
+    for (int i = msgs ? msgs->len - 1 : -1; i >= 0; i--) {
+        if (msgs->v[i].role && !strcmp(msgs->v[i].role, "user")) { last_user = i; break; }
+    }
+    for (int i = 0; i < last_user; i++) {
+        chat_msg *m = &msgs->v[i];
+        if (!m->role || strcmp(m->role, "assistant")) continue;
+        free(m->reasoning);
+        m->reasoning = NULL;
+        if (m->content && !strncmp(m->content, "<think>", 7)) {
+            const char *end = strstr(m->content + 7, "</think>");
+            if (end) {
+                char *rest = xstrdup(end + 8);
+                free(m->content);
+                m->content = rest;
+            }
+        }
+    }
+}
+
 static char *render_qwen4_chat_prompt_text(const chat_msgs *msgs, const char *tool_schemas,
                                            ds4_think_mode think_mode) {
     buf out = {0};
@@ -4460,6 +4489,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     bool got_messages = false;
     bool tool_choice_none = false;
     bool got_thinking = false;
+    bool preserve_thinking = true;
     bool thinking_enabled = true;
     ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
     chat_msgs msgs = {0};
@@ -4581,10 +4611,18 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                 goto bad;
             }
         } else if (!strcmp(key, "chat_template_kwargs")) {
-            if (!parse_chat_template_kwargs(&p, &thinking_enabled, &got_thinking, &reasoning_effort)) {
+            if (!parse_chat_template_kwargs(&p, &thinking_enabled, &got_thinking, &reasoning_effort,
+                                            &preserve_thinking)) {
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "preserve_thinking")) {
+            bool preserve = true;
+            if (!json_lit(&p, "null") && !json_bool(&p, &preserve)) {
+                free(key);
+                goto bad;
+            }
+            preserve_thinking = preserve;
         } else if (!strcmp(key, "think")) {
             if (!json_bool(&p, &thinking_enabled)) {
                 free(key);
@@ -4629,6 +4667,8 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
+    if (!preserve_thinking && r->model_syntax == SERVER_MODEL_SYNTAX_QWEN4)
+        qwen4_drop_history_reasoning(&msgs);
     r->prompt_text = render_chat_prompt_text_for_syntax(
         r->model_syntax, &msgs, active_tool_schemas,
         &r->tool_orders, r->think_mode);
@@ -18823,10 +18863,10 @@ static void test_qwen_reasoning_effort_levels(void) {
     bool enabled = true, got = false;
     ds4_think_mode mode = DS4_THINK_HIGH;
     const char *kwargs = "{\"enable_thinking\": false, \"reasoning_effort\": \"low\", \"preserve_thinking\": true}";
-    TEST_ASSERT(parse_chat_template_kwargs(&kwargs, &enabled, &got, &mode));
+    TEST_ASSERT(parse_chat_template_kwargs(&kwargs, &enabled, &got, &mode, NULL));
     TEST_ASSERT(!enabled && got && mode == DS4_THINK_LOW);
     kwargs = "null";
-    TEST_ASSERT(parse_chat_template_kwargs(&kwargs, &enabled, &got, &mode));
+    TEST_ASSERT(parse_chat_template_kwargs(&kwargs, &enabled, &got, &mode, NULL));
     TEST_ASSERT(!enabled && mode == DS4_THINK_LOW);
 
     chat_msgs msgs = {0};
@@ -19302,6 +19342,65 @@ static void test_render_qwen4_history_and_tools(void) {
     TEST_ASSERT(paris && rome && paris < rome);
     free(prompt);
     chat_msgs_free(&msgs);
+}
+
+static void qwen4_test_push(chat_msgs *msgs, const char *role, const char *content, const char *reasoning) {
+    chat_msg m = {0};
+    m.role = xstrdup(role);
+    m.content = xstrdup(content);
+    if (reasoning) m.reasoning = xstrdup(reasoning);
+    chat_msgs_push(msgs, m);
+}
+
+static void test_qwen4_preserve_thinking_false(void) {
+    /* chat_template_kwargs carries the flag; null and absent mean true */
+    bool enabled = true, got = false, preserve = true;
+    ds4_think_mode mode = DS4_THINK_HIGH;
+    const char *kwargs = "{\"preserve_thinking\": false}";
+    TEST_ASSERT(parse_chat_template_kwargs(&kwargs, &enabled, &got, &mode, &preserve));
+    TEST_ASSERT(!preserve && enabled && !got);
+    kwargs = "{\"preserve_thinking\": null}";
+    TEST_ASSERT(parse_chat_template_kwargs(&kwargs, &enabled, &got, &mode, &preserve));
+    TEST_ASSERT(preserve);
+    kwargs = "{\"preserve_thinking\": \"no\"}";
+    TEST_ASSERT(!parse_chat_template_kwargs(&kwargs, &enabled, &got, &mode, &preserve));
+
+    /* assistant turns before the last user turn lose their reasoning */
+    chat_msgs msgs = {0};
+    qwen4_test_push(&msgs, "user", "One?", NULL);
+    qwen4_test_push(&msgs, "assistant", "Lisbon.", "First thought.");
+    qwen4_test_push(&msgs, "user", "Two?", NULL);
+    qwen4_test_push(&msgs, "assistant", "<think>Inline thought.</think>Madrid.", NULL);
+    qwen4_test_push(&msgs, "user", "Three?", NULL);
+    qwen4_drop_history_reasoning(&msgs);
+    char *prompt = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN4, &msgs, NULL, NULL, DS4_THINK_HIGH);
+    TEST_ASSERT(prompt && !strcmp(prompt,
+        "<|im_start|>system\n" QO "Reasoning effort is set to high." QC "<|im_end|>\n"
+        "<|im_start|>user\n" QO "One?" QC "<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>" QO "Lisbon." QC "<|im_end|>\n"
+        "<|im_start|>user\n" QO "Two?" QC "<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>" QO "Madrid." QC "<|im_end|>\n"
+        "<|im_start|>user\n" QO "Three?" QC "<|im_end|>\n"
+        "<|im_start|>assistant\n<think>"));
+    free(prompt);
+    chat_msgs_free(&msgs);
+
+    /* the turn after the last user turn keeps it; with no user turn all is kept */
+    chat_msgs tail = {0};
+    qwen4_test_push(&tail, "user", "One?", NULL);
+    qwen4_test_push(&tail, "assistant", "Lisbon.", "First thought.");
+    qwen4_test_push(&tail, "user", "Two?", NULL);
+    qwen4_test_push(&tail, "assistant", "Madrid.", "Second thought.");
+    qwen4_drop_history_reasoning(&tail);
+    TEST_ASSERT(tail.v[1].reasoning == NULL);
+    TEST_ASSERT(tail.v[3].reasoning && !strcmp(tail.v[3].reasoning, "Second thought."));
+    chat_msgs_free(&tail);
+    chat_msgs nouser = {0};
+    qwen4_test_push(&nouser, "system", "Be brief.", NULL);
+    qwen4_test_push(&nouser, "assistant", "Hello.", "Greeting.");
+    qwen4_drop_history_reasoning(&nouser);
+    TEST_ASSERT(nouser.v[1].reasoning && !strcmp(nouser.v[1].reasoning, "Greeting."));
+    chat_msgs_free(&nouser);
 }
 
 static void test_qwen4_checkpoint_suffixes_match_render(void) {
@@ -23583,6 +23682,7 @@ static void ds4_server_unit_tests_run(void) {
     test_qwen4_json_pydumps();
     test_render_qwen4_chat_prompt_text();
     test_render_qwen4_history_and_tools();
+    test_qwen4_preserve_thinking_false();
     test_qwen4_checkpoint_suffixes_match_render();
     test_qwen4_reasoning_levels();
     test_qwen_thinking_visible_text_matches_render();
