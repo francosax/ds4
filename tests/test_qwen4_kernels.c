@@ -1082,8 +1082,12 @@ static void test_ple(arena_t *a, uint32_t E, uint32_t T) {
 
 /* ---- router ---- */
 
+static void test_router_width(arena_t *a, uint32_t E, uint32_t NE, uint32_t k, uint32_t T);
 static void test_router(arena_t *a, uint32_t NE, uint32_t k, uint32_t T) {
-    const uint32_t E = 2560;
+    test_router_width(a, 2560, NE, k, T);
+}
+
+static void test_router_width(arena_t *a, uint32_t E, uint32_t NE, uint32_t k, uint32_t T) {
     double *gate_w;
     const uint64_t gate_off = arena_f32(a, E, &gate_w, -0.05f, 0.05f);
     float *x = rand_vec((uint64_t)T * E, 1.0f);
@@ -3822,6 +3826,34 @@ int main(void) {
     test_mtp(&arena, 64, 4);
     test_hc_norm_reuse(&arena);
     test_gdn_prefill_dispatch();
+    /* Qwen4-35B-A3B ratios: 2048 wide, rank-256 hyper-connections, 16 attention
+     * heads over 2 KV heads (group 8), 32 GDN value heads on 16 key heads,
+     * 8 routed experts of 256 with 512-wide rows, experts in Q8_0, Q4_K and
+     * MXFP4 as the converter writes them. */
+    printf("qwen4-35b shapes\n");
+    test_hc(&arena, 2048, 256, 3, 1u);
+    test_hc(&arena, 2048, 256, 1, 0u);
+    test_hc(&arena, 2048, 256, 2, 8u);
+    test_gdn(&arena, 16, 32, 128, 5);
+    test_gdn(&arena, 16, 32, 128, 40);
+    test_ple(&arena, 2048, 3);
+    test_router_width(&arena, 2048, 256, 8, 3);
+    test_attention(&arena, 16, 2, 256, 64, 4, 128, 2, 21);
+    test_moe(&arena, 16, 8, 2048, 512, 2, 8u);
+    test_moe(&arena, 16, 8, 2048, 512, 37, 8u);
+    test_moe_types(&arena, 16, 8, 2048, 512, 1, 12u, 12u);
+    test_moe_types(&arena, 16, 8, 2048, 512, 2, 12u, 12u);
+    test_moe_types(&arena, 16, 8, 2048, 512, 3, 12u, 12u);
+    test_moe_types(&arena, 16, 8, 2048, 512, 37, 12u, 12u);
+    test_moe_types(&arena, 16, 8, 2048, 512, 100, 12u, 12u);
+    test_moe_types(&arena, 16, 8, 2048, 512, 1, 12u, 39u);
+    test_moe_types(&arena, 16, 8, 2048, 512, 37, 12u, 39u);
+    test_dense_mm(&arena, 2048, 512, 37, 0u);
+    test_dense_mm(&arena, 2048, 4096, 33, 8u);
+    test_dense_mm(&arena, 8192, 256, 33, 1u);
+    test_dense_mm(&arena, 256, 8192, 40, 1u);
+    test_multi_gemv(&arena, 2048, 2);
+    test_mtp(&arena, 2048, 4);
     printf("all qwen4 kernel tests passed\n");
     return 0;
 }
