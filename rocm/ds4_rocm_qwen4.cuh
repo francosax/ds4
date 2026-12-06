@@ -869,8 +869,11 @@ __device__ __forceinline__ unsigned q4k_unit_base(unsigned unit) {
     return (unit / 32) * 256 + (ub / 8) * 64 + (ub % 8) * 4;
 }
 
-/* Q4_K gate and up: one wave per output row, K/8 units per row and weight. */
-template<unsigned NT>
+/* Q4_K gate and up: one wave per output row, K/8 units per row and weight.
+ * Each step is written in two phases, the unit loads and then the products:
+ * on gfx1151 that form runs the Qwen4-35B decode launch in 54 us against 61
+ * for the single-phase loop (STEPS > 1 was slower: 63 and 66 us). */
+template<unsigned NT, unsigned STEPS = 1>
 __global__ void moe_mv_run_q4k(float *out, const float *x, const int *selected,
         const char *w0, const char *w1, const char *sh0, const char *sh1,
         unsigned NE, unsigned NS, unsigned K, unsigned M, uint64_t rb, uint64_t srb) {
@@ -890,14 +893,23 @@ __global__ void moe_mv_run_q4k(float *out, const float *x, const int *selected,
         }
     } else if (e >= 0 && (unsigned)e < NE) {
         const uint64_t off = ((uint64_t)e * M + row) * rb;
-        for (unsigned unit = lane; unit < K / 8; unit += 32) {
-            const q4k_unit u0 = q4k_load_unit(w0 + off, unit), u1 = q4k_load_unit(w1 + off, unit);
-            const unsigned base = q4k_unit_base(unit);
+        const unsigned units = K / 8;
+        for (unsigned unit = lane; unit < units; unit += 32 * STEPS) {
+            q4k_unit u0[STEPS], u1[STEPS];
             #pragma unroll
-            for (unsigned t = 0; t < NT; t++) if (pairs[t] >= 0) {
-                const float *xb = x + (uint64_t)t * K + base;
-                a[t] += q4k_unit_dot(u0, xb);
-                b[t] += q4k_unit_dot(u1, xb);
+            for (unsigned s = 0; s < STEPS; s++) if (unit + 32 * s < units) {
+                u0[s] = q4k_load_unit(w0 + off, unit + 32 * s);
+                u1[s] = q4k_load_unit(w1 + off, unit + 32 * s);
+            }
+            #pragma unroll
+            for (unsigned s = 0; s < STEPS; s++) if (unit + 32 * s < units) {
+                const unsigned base = q4k_unit_base(unit + 32 * s);
+                #pragma unroll
+                for (unsigned t = 0; t < NT; t++) if (pairs[t] >= 0) {
+                    const float *xb = x + (uint64_t)t * K + base;
+                    a[t] += q4k_unit_dot(u0[s], xb);
+                    b[t] += q4k_unit_dot(u1[s], xb);
+                }
             }
         }
     }
@@ -908,8 +920,10 @@ __global__ void moe_mv_run_q4k(float *out, const float *x, const int *selected,
     }
 }
 
-/* Q4_K down: a wave owns four rows, K/8 units each. */
-template<unsigned NT>
+/* Q4_K down: a wave owns four rows, K/8 units each, one row after the other
+ * (no division by the runtime unit count: 42.6 -> 33.7 us for the Qwen4-35B
+ * decode launch), with the same two-phase steps as gate and up. */
+template<unsigned NT, unsigned STEPS = 1>
 __global__ void moe_mv_run_q4k_down(float *out, const float *x, const int *selected,
         const char *w0, const char *sh0,
         unsigned NE, unsigned NS, unsigned K, unsigned M, uint64_t rb, uint64_t srb) {
@@ -933,16 +947,18 @@ __global__ void moe_mv_run_q4k_down(float *out, const float *x, const int *selec
     } else if (e >= 0 && (unsigned)e < NE) {
         const char *r0 = w0 + ((uint64_t)e * M + row0) * rb;
         const unsigned units = K / 8;
-        for (unsigned n = lane; n < 4 * units; n += 32) {
-            const unsigned r = n / units, unit = n % units;
-            if (row0 + r >= M) continue;
-            const q4k_unit u = q4k_load_unit(r0 + r * rb, unit);
-            const unsigned base = q4k_unit_base(unit);
-            #pragma unroll
-            for (unsigned t = 0; t < NT; t++) if (pairs[t] >= 0) {
-                const float part = q4k_unit_dot(u, xt[t] + base);
+        #pragma unroll
+        for (unsigned r = 0; r < 4; r++) if (row0 + r < M) {
+            for (unsigned unit = lane; unit < units; unit += 32 * STEPS) {
+                q4k_unit u[STEPS];
                 #pragma unroll
-                for (unsigned j = 0; j < 4; j++) a[t][j] += r == j ? part : 0.0f;
+                for (unsigned s = 0; s < STEPS; s++) if (unit + 32 * s < units) u[s] = q4k_load_unit(r0 + r * rb, unit + 32 * s);
+                #pragma unroll
+                for (unsigned s = 0; s < STEPS; s++) if (unit + 32 * s < units) {
+                    const unsigned base = q4k_unit_base(unit + 32 * s);
+                    #pragma unroll
+                    for (unsigned t = 0; t < NT; t++) if (pairs[t] >= 0) a[t][r] += q4k_unit_dot(u[s], xt[t] + base);
+                }
             }
         }
     }
