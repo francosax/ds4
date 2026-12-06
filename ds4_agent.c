@@ -5495,6 +5495,15 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
                                     text, text_len, &w->transcript,
                                     NULL,
                                     load_err, sizeof(load_err));
+        /* Equal text is not equal tokens: a control marker and the same
+         * characters written as plain text render alike. A file written by a
+         * build that tokenized the prompt differently must be rebuilt. */
+        if (loaded && (w->transcript.len != sys.len ||
+                       memcmp(w->transcript.v, sys.v, (size_t)sys.len * sizeof(sys.v[0])) != 0)) {
+            agent_trace(w, "sysprompt kv token mismatch file=%s: rebuilding", w->sysprompt_path);
+            ds4_session_invalidate(w->session);
+            loaded = false;
+        }
         if (loaded) {
             agent_trace(w, "sysprompt kv hit file=%s tokens=%d",
                         w->sysprompt_path, w->transcript.len);
