@@ -59384,6 +59384,106 @@ static const ds4_vision_span *qwen4_fake_spans(size_t *count) {
     *count = n;
     return spans;
 }
+/* A decode token reads its n-gram rows from 16 scattered pages.  Cold, the
+ * SSD needs 0.5-1 ms for them, and the GPU has only the layers before the PLE
+ * one (0.36 ms on Strix Halo) to cover the wait.  The rows depend on token
+ * ids alone, so they are queued as soon as an id is known or guessed: the
+ * argmax of the logits just read, an MTP parent and its drafts while the
+ * predictor still runs.  Advice only: a wrong guess costs a few page reads.
+ * DS4_QWEN4_NO_NGRAM_HINT turns it off. */
+enum { QWEN4_NGRAM_HINT_TOKENS = 3 };       /* an MTP parent and two drafts */
+
+typedef struct {
+    int tok[QWEN4_NGRAM_HINT_TOKENS];       /* tokens expected at pos.. */
+    uint32_t ids[QWEN4_NGRAM_HINT_TOKENS * DS4_MAX_PLE_HEADS];  /* their rows */
+    uint32_t tokens, pos;
+    uint32_t cold_credit;       /* decode tokens left to guess after a slow read */
+    uint64_t hit, miss, none, slow_reads;
+} qwen4_ngram_hints;
+
+static DS4_MAYBE_UNUSED bool qwen4_ngram_hint_enabled(const ds4_model *m) {
+#if defined(__APPLE__) || !defined(POSIX_FADV_WILLNEED)
+    (void)m;
+    return false;
+#else
+    static int off = -1;
+    if (off < 0) off = getenv("DS4_QWEN4_NO_NGRAM_HINT") != NULL;
+    return !off && m->ngram_tensor && m->ngram_fd >= 0 && !m->ngram_map;
+#endif
+}
+
+/* Expect `token` as the index-th token forwarded from `pos` (the earlier ones
+ * were hinted before) on top of the n-gram context `ple_prev`, and queue its
+ * rows.  Returns whether the rows were newly queued. */
+static DS4_MAYBE_UNUSED bool qwen4_ngram_hint(qwen4_ngram_hints *h, const ds4_model *m, const int *ple_prev,
+                                              uint32_t pos, uint32_t index, int token) {
+    if (!qwen4_ngram_hint_enabled(m) || index >= QWEN4_NGRAM_HINT_TOKENS ||
+        token < 0 || token >= (int)DS4_N_VOCAB) return false;
+    if (h->pos != pos) h->tokens = 0;
+    h->pos = pos;
+    if (index > h->tokens) return false;
+    int prev[DS4_MAX_PLE_NGRAM];
+    uint32_t ids[DS4_MAX_PLE_HEADS];
+    memcpy(prev, ple_prev, sizeof(prev));
+    for (uint32_t t = 0; t < index; t++) qwen4_ple_step(h->tok[t], prev, ids);
+    qwen4_ple_step(token, prev, ids);
+    uint32_t *slot = h->ids + (size_t)index * DS4_MAX_PLE_HEADS;
+    if (index < h->tokens && h->tok[index] == token && !memcmp(slot, ids, DS4_N_PLE_HEADS * sizeof(ids[0])))
+        return false;       /* queued already */
+    for (uint32_t i = 0; i < DS4_N_PLE_HEADS; i++) qwen4_ngram_advise(m, ids[i]);
+    memcpy(slot, ids, DS4_N_PLE_HEADS * sizeof(ids[0]));
+    h->tok[index] = token;
+    h->tokens = index + 1u;     /* later hints assumed another token here */
+    return true;
+}
+
+/* The rows of T tokens are about to be read at `pos`: how many leading
+ * tokens have theirs queued already.  The hints are consumed. */
+static DS4_MAYBE_UNUSED uint32_t qwen4_ngram_hints_take(qwen4_ngram_hints *h, uint32_t pos,
+                                                        const uint32_t *ids, uint32_t T) {
+    const size_t heads = DS4_N_PLE_HEADS;
+    uint32_t hinted = 0;
+    if (h->tokens && h->pos == pos) {
+        while (hinted < T && hinted < h->tokens &&
+               !memcmp(h->ids + (size_t)hinted * DS4_MAX_PLE_HEADS, ids + (size_t)hinted * heads,
+                       heads * sizeof(ids[0]))) hinted++;
+        h->miss += (T < h->tokens ? T : h->tokens) - hinted;
+    }
+    h->hit += hinted;
+    if (T <= QWEN4_NGRAM_HINT_TOKENS) h->none += T - hinted;
+    h->tokens = 0;
+    return hinted;
+}
+
+/* A decode read this slow waited for the disk: guess the next tokens for a
+ * while (the MTP cycle hints its own without asking). */
+static DS4_MAYBE_UNUSED void qwen4_ngram_hints_read_time(qwen4_ngram_hints *h, uint32_t T, double seconds) {
+    if (T > QWEN4_NGRAM_HINT_TOKENS) return;
+    if (seconds > 150e-6) {
+        h->cold_credit = 64u;
+        h->slow_reads++;
+    } else if (h->cold_credit) {
+        h->cold_credit--;
+    }
+}
+
+/* qwen4_ngram_read for the rows of T tokens whose first `hinted` tokens are
+ * queued already: those are not advised again. */
+static DS4_MAYBE_UNUSED bool qwen4_ngram_read_hinted(const ds4_model *m, const uint32_t *ids, uint32_t T,
+                                                     uint32_t hinted, float *out) {
+    const size_t heads = DS4_N_PLE_HEADS, count = (size_t)T * heads;
+    if (!hinted || hinted > T || count >= 256u || !m || !m->ngram_tensor)
+        return qwen4_ngram_read(m, ids, count, out);
+    const size_t width = m->ngram_tensor->dim[0];
+    for (size_t i = (size_t)hinted * heads; i < count; i++) {
+        if (ids[i] >= m->ngram_tensor->dim[1]) { errno = EINVAL; return false; }
+        qwen4_ngram_advise(m, ids[i]);
+    }
+    for (size_t i = 0; i < count; i++)
+        if (!qwen4_ngram_row(m, ids[i], out + i * width)) return false;
+    return true;
+}
+
 #ifdef DS4_HAS_QWEN4_GPU
 /* ------------------------------------------------------------------------
  * Qwen3.8-Flash-Next GPU graph.  One command batch per forward; f32
@@ -59427,6 +59527,7 @@ typedef struct ds4_qwen4_gpu_graph {
     ds4_gpu_tensor *qkv, *z, *ga, *gb, *lin_o;
     ds4_gpu_tensor *ple_emb, *ple_key, *ple_val, *ple_gated, *ple_normed, *ple_hist;
     int ple_prev[DS4_MAX_PLE_NGRAM];
+    qwen4_ngram_hints ngram_hints;  /* rows queued on the disk ahead of their read */
     ds4_gpu_tensor *qg, *kp, *vp, *iq, *ik, *q, *gate, *iqn, *attn_o;
     ds4_gpu_tensor *score, *tile_max, *sel_blocks, *sel_tokens, *n_sel, *attn_part;
     ds4_gpu_tensor *router, *selected, *weights, *mid, *part, *sh_gate_logit;
@@ -59592,6 +59693,11 @@ static bool qwen4_graph_weights_supported(const ds4_weights *w) {
 }
 
 static void qwen4_graph_free(ds4_qwen4_gpu_graph *g) {
+    if (g && getenv("DS4_QWEN4_NGRAM_STATS") && (g->ngram_hints.hit || g->ngram_hints.miss || g->ngram_hints.none)) {
+        fprintf(stderr, "ds4: Qwen n-gram rows: %" PRIu64 " decode tokens queued ahead, %" PRIu64
+                " guessed wrong, %" PRIu64 " not queued, %" PRIu64 " slow reads\n",
+                g->ngram_hints.hit, g->ngram_hints.miss, g->ngram_hints.none, g->ngram_hints.slow_reads);
+    }
     if (!g) return;
     ds4_gpu_tensor **all[] = {
         &g->ple_hist, &g->logits,
@@ -60674,12 +60780,26 @@ static bool qwen4_ngram_overlap_enabled(void) {
 #endif
 }
 
+/* DS4_QWEN4_TIMING: seconds spent reading rows and uploading them */
+static double g_qwen4_ngram_read_sec, g_qwen4_ngram_upload_sec;
+
+static void qwen4_graph_ngram_hint(ds4_qwen4_gpu_graph *g, const ds4_model *m, uint32_t index, int token) {
+    qwen4_ngram_hint(&g->ngram_hints, m, g->ple_prev, g->pos, index, token);
+}
+
 static bool qwen4_graph_stage_ngrams(ds4_qwen4_gpu_graph *g, const ds4_model *m, uint32_t T) {
-    if (!qwen4_ngram_read(m, g->host_ple_ids, (size_t)T * DS4_N_PLE_HEADS, g->host_row)) {
+    const uint32_t hinted = qwen4_ngram_hints_take(&g->ngram_hints, g->pos, g->host_ple_ids, T);
+    const double t0 = now_sec();
+    if (!qwen4_ngram_read_hinted(m, g->host_ple_ids, T, hinted, g->host_row)) {
         fprintf(stderr, "ds4: n-gram read failed: %s\n", strerror(errno));
         return false;
     }
-    return ds4_gpu_tensor_write(g->ple_emb, 0, g->host_row, (uint64_t)T * DS4_N_EMBD * sizeof(float)) != 0;
+    const double t1 = now_sec();
+    qwen4_ngram_hints_read_time(&g->ngram_hints, T, t1 - t0);
+    const bool ok = ds4_gpu_tensor_write(g->ple_emb, 0, g->host_row, (uint64_t)T * DS4_N_EMBD * sizeof(float)) != 0;
+    g_qwen4_ngram_read_sec += t1 - t0;
+    g_qwen4_ngram_upload_sec += now_sec() - t1;
+    return ok;
 }
 
 /* Forward T tokens at g->pos..; logits (optional) receive the last token's
@@ -60836,12 +60956,19 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         static int n_calls;
         acc[0] += t1 - t0; acc[1] += t2 - t1; acc[2] += t3 - t2; acc[3] += now_sec() - t3;
         if (++n_calls % 50 == 0) {
-            fprintf(stderr, "ds4: Qwen3.8 forward(T=%u) avg ms: stage %.3f encode %.3f gpu %.3f read %.3f\n", T,
-                    1e3 * acc[0] / 50, 1e3 * acc[1] / 50, 1e3 * acc[2] / 50, 1e3 * acc[3] / 50);
+            fprintf(stderr, "ds4: Qwen3.8 forward(T=%u) avg ms: stage %.3f encode %.3f gpu %.3f read %.3f"
+                    " (n-gram rows %.3f, upload %.3f)\n", T,
+                    1e3 * acc[0] / 50, 1e3 * acc[1] / 50, 1e3 * acc[2] / 50, 1e3 * acc[3] / 50,
+                    1e3 * g_qwen4_ngram_read_sec / 50, 1e3 * g_qwen4_ngram_upload_sec / 50);
             memset(acc, 0, sizeof(acc));
+            g_qwen4_ngram_read_sec = g_qwen4_ngram_upload_sec = 0.0;
         }
     }
     if (ok) g->pos += T;
+    /* rows were cold lately: queue those of the most likely next token while
+     * the caller samples (an MTP cycle hints its own parent and drafts) */
+    if (ok && logits_out && !all_rows && T == 1u && g->ngram_hints.cold_credit && qwen4_ngram_hint_enabled(m))
+        qwen4_graph_ngram_hint(g, m, 0, sample_argmax(logits_out, DS4_N_VOCAB));
     if (g->snap_after_first) {
         g->snap_valid = ok;
         g->snap_after_first = false;
@@ -76525,8 +76652,10 @@ static bool qwen4_spec_force_accept(void) {
 static void qwen4_session_draft(ds4_session *s, uint32_t row, int parent, uint32_t idx) {
     int d = -1;
     s->glm_mtp_have = 0;
+    qwen4_graph_ngram_hint(&s->qwen4_graph, &s->engine->model, 0, parent);
     if (qwen4_graph_mtp_step(&s->qwen4_graph, &s->engine->model, &s->engine->weights,
                              row, parent, idx, true, NULL, &d)) {
+        qwen4_graph_ngram_hint(&s->qwen4_graph, &s->engine->model, 1, d);
         s->glm_mtp_draft = d;
         s->glm_mtp_parent = parent;
         s->glm_mtp_have = 1;
@@ -76639,15 +76768,18 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         if (parent_miss) s->qwen4_spec_parent_miss++;
         const int parent = qwen4_spec_target_argmax(s, s->logits,
                                                     ignore_eos, think_mode);
+        qwen4_graph_ngram_hint(g, m, 0, parent);
         int draft = -1;
         s->glm_mtp_have2 = false;
         if (qwen4_graph_mtp_step(&s->qwen4_graph, m, w, 0, parent, pos, true, NULL, &draft)) {
+            qwen4_graph_ngram_hint(g, m, 1, draft);
             s->glm_mtp_draft = draft;
             s->glm_mtp_parent = parent;
             s->glm_mtp_have = 1;
             if (depth == 3 && pos + 2u <= g->ctx_cap) {
                 int draft2 = -1;
                 if (qwen4_graph_mtp_chain_step(&s->qwen4_graph, m, w, draft, pos + 1u, &draft2)) {
+                    qwen4_graph_ngram_hint(g, m, 2, draft2);
                     s->glm_mtp_draft2 = draft2;
                     s->glm_mtp_have2 = true;
                 }
@@ -76749,6 +76881,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         memcpy(s->logits, rows + (T - 1u) * V, (size_t)V * sizeof(float));
         const int parent = qwen4_spec_target_argmax(s, s->logits,
                                                     ignore_eos, think_mode);
+        qwen4_graph_ngram_hint(g, m, 0, parent);
         bool have_next = false;
         int draft = -1;
         if (deep) {
@@ -76765,12 +76898,14 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
             have_next = qwen4_graph_mtp_steps(g, m, w, 0, next_tokens, 2u, pos, true, NULL, &draft);
         }
         if (have_next) {
+            qwen4_graph_ngram_hint(g, m, 1, draft);
             s->glm_mtp_draft = draft;
             s->glm_mtp_parent = parent;
             s->glm_mtp_have = 1;
             if (depth == 3 && g->pos + 1u < g->ctx_cap) {
                 int draft2 = -1;
                 if (qwen4_graph_mtp_chain_step(g, m, w, draft, g->pos, &draft2)) {
+                    qwen4_graph_ngram_hint(g, m, 2, draft2);
                     s->glm_mtp_draft2 = draft2;
                     s->glm_mtp_have2 = true;
                 }
@@ -76795,15 +76930,18 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         memcpy(s->logits, rows + V, (size_t)V * sizeof(float));
         const int parent = qwen4_spec_target_argmax(s, s->logits,
                                                     ignore_eos, think_mode);
+        qwen4_graph_ngram_hint(g, m, 0, parent);
         const int next_tokens[2] = {d, parent};
         int draft = -1;
         if (qwen4_graph_mtp_steps(g, m, w, 0, next_tokens, 2u, pos, true, NULL, &draft)) {
+            qwen4_graph_ngram_hint(g, m, 1, draft);
             s->glm_mtp_draft = draft;
             s->glm_mtp_parent = parent;
             s->glm_mtp_have = 1;
             if (depth == 3 && g->pos + 1u < g->ctx_cap) {
                 int draft2 = -1;
                 if (qwen4_graph_mtp_chain_step(g, m, w, draft, g->pos, &draft2)) {
+                    qwen4_graph_ngram_hint(g, m, 2, draft2);
                     s->glm_mtp_draft2 = draft2;
                     s->glm_mtp_have2 = true;
                 }
@@ -76839,14 +76977,17 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     {
         const int parent = qwen4_spec_target_argmax(s, s->logits,
                                                     ignore_eos, think_mode);
+        qwen4_graph_ngram_hint(g, m, 0, parent);
         int draft = -1;
         if (qwen4_graph_mtp_step(g, m, w, 0, parent, pos, true, NULL, &draft)) {
+            qwen4_graph_ngram_hint(g, m, 1, draft);
             s->glm_mtp_draft = draft;
             s->glm_mtp_parent = parent;
             s->glm_mtp_have = 1;
             if (depth == 3 && pos + 2u <= g->ctx_cap) {
                 int draft2 = -1;
                 if (qwen4_graph_mtp_chain_step(g, m, w, draft, pos + 1u, &draft2)) {
+                    qwen4_graph_ngram_hint(g, m, 2, draft2);
                     s->glm_mtp_draft2 = draft2;
                     s->glm_mtp_have2 = true;
                 }

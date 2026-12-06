@@ -122,6 +122,96 @@ int main(void) {
         assert(qwen4_ngram_read(&r, rows, 16, out));
         model_close(&r);
     }
+#ifndef __APPLE__
+    /* rows queued ahead of a decode read: the bookkeeping of the hints */
+    {
+        const ds4_shape saved_shape = g_ds4_shape;
+        const ds4_qwen4_ple_hash saved_hash = g_ds4_qwen4_ple;
+        g_ds4_shape.n_ple_ngram = 3;
+        g_ds4_shape.n_ple_heads_per_ngram = 8;
+        g_ds4_shape.ple_eos_id = 7;
+        g_ds4_shape.n_vocab = 5000;
+        memset(&g_ds4_qwen4_ple, 0, sizeof(g_ds4_qwen4_ple));
+        g_ds4_qwen4_ple.multiplier[0] = 0x9e3779b1u;
+        g_ds4_qwen4_ple.multiplier[1] = 0x85ebca77u;
+        g_ds4_qwen4_ple.multiplier[2] = 0xc2b2ae3du;
+        enum { H = 16 };
+        assert(DS4_N_PLE_HEADS == H);
+        for (uint32_t i = 0; i < H; i++) {
+            g_ds4_qwen4_ple.head_vocab[i] = 59u + i % 3u;
+            g_ds4_qwen4_ple.head_offset[i] = i * 62u;
+        }
+        g_ds4_qwen4_ple.n_heads = H;
+        g_ds4_qwen4_ple.n_rows = 1000;
+        int prev[DS4_MAX_PLE_NGRAM], walk[DS4_MAX_PLE_NGRAM];
+        uint32_t ids[3 * H], scratch[DS4_MAX_PLE_HEADS];
+        for (int i = 0; i < DS4_MAX_PLE_NGRAM; i++) prev[i] = 7;
+        qwen4_ple_step(11, prev, scratch);
+        qwen4_ple_step(12, prev, scratch);
+        const int toks[3] = {100, 200, 300};
+        memcpy(walk, prev, sizeof(walk));
+        for (int t = 0; t < 3; t++) qwen4_ple_step(toks[t], walk, ids + t * H);
+        assert(memcmp(ids, ids + H, sizeof(uint32_t) * H) && memcmp(ids + H, ids + 2 * H, sizeof(uint32_t) * H));
+
+        qwen4_ngram_hints h = {0};
+        assert(qwen4_ngram_hint(&h, &m, prev, 40, 0, toks[0]));
+        assert(!qwen4_ngram_hint(&h, &m, prev, 40, 0, toks[0]));       /* queued already */
+        assert(!qwen4_ngram_hint(&h, &m, prev, 40, 2, toks[2]));       /* no hint for the token before */
+        assert(qwen4_ngram_hint(&h, &m, prev, 40, 1, toks[1]));
+        assert(qwen4_ngram_hint(&h, &m, prev, 40, 2, toks[2]) && h.tokens == 3);
+        /* each hinted token carries the context of the ones before it */
+        assert(qwen4_ngram_hints_take(&h, 40, ids, 3) == 3 && h.hit == 3 && h.miss == 0 && h.none == 0);
+        assert(h.tokens == 0 && qwen4_ngram_hints_take(&h, 40, ids, 3) == 0 && h.none == 3);    /* consumed */
+        /* a wrong second guess: the first token only */
+        assert(qwen4_ngram_hint(&h, &m, prev, 40, 0, toks[0]) && qwen4_ngram_hint(&h, &m, prev, 40, 1, 201) &&
+               qwen4_ngram_hint(&h, &m, prev, 40, 2, toks[2]));
+        assert(qwen4_ngram_hints_take(&h, 40, ids, 3) == 1 && h.hit == 4 && h.miss == 2);
+        /* hints for another position */
+        assert(qwen4_ngram_hint(&h, &m, prev, 40, 0, toks[0]));
+        assert(qwen4_ngram_hints_take(&h, 41, ids, 3) == 0 && h.hit == 4 && h.miss == 2);
+        /* a new first token drops the later ones; a new position drops all */
+        assert(qwen4_ngram_hint(&h, &m, prev, 50, 0, toks[0]) && qwen4_ngram_hint(&h, &m, prev, 50, 1, toks[1]));
+        assert(qwen4_ngram_hint(&h, &m, prev, 50, 0, 101) && h.tokens == 1);
+        assert(qwen4_ngram_hint(&h, &m, prev, 51, 0, toks[0]) && h.tokens == 1 && h.pos == 51);
+        /* one decode token, and fewer tokens read than hinted */
+        assert(qwen4_ngram_hints_take(&h, 51, ids, 1) == 1 && h.hit == 5);
+        assert(qwen4_ngram_hint(&h, &m, prev, 52, 0, toks[0]) && qwen4_ngram_hint(&h, &m, prev, 52, 1, toks[1]));
+        assert(qwen4_ngram_hints_take(&h, 52, ids, 1) == 1 && h.hit == 6 && h.miss == 2);
+        /* refused: index, token id, a resident table */
+        assert(!qwen4_ngram_hint(&h, &m, prev, 60, QWEN4_NGRAM_HINT_TOKENS, toks[0]));
+        assert(!qwen4_ngram_hint(&h, &m, prev, 60, 0, -1) && !qwen4_ngram_hint(&h, &m, prev, 60, 0, 5000));
+        {
+            ds4_model r;
+            model_open(&r, path, false, false);
+            assert(model_qwen_ngrams_make_resident(&r, false, NULL));
+            assert(!qwen4_ngram_hint(&h, &r, prev, 61, 0, toks[0]));
+            model_close(&r);
+        }
+        /* a slow decode read opens the guessing window, fast ones close it */
+        const uint64_t slow0 = h.slow_reads;
+        qwen4_ngram_hints_read_time(&h, 1, 1e-3);
+        assert(h.cold_credit == 64 && h.slow_reads == slow0 + 1);
+        qwen4_ngram_hints_read_time(&h, 3, 1e-5);
+        assert(h.cold_credit == 63);
+        qwen4_ngram_hints_read_time(&h, 4096, 1.0);        /* a prefill batch says nothing */
+        assert(h.cold_credit == 63 && h.slow_reads == slow0 + 1);
+        /* the hinted read returns the rows of the plain read */
+        float *plain = malloc(3 * H * 160 * sizeof(float)), *hinted = malloc(3 * H * 160 * sizeof(float));
+        assert(plain && hinted && qwen4_ngram_read(&m, ids, 3 * H, plain));
+        for (uint32_t k = 0; k <= 3; k++) {
+            memset(hinted, 0xff, 3 * H * 160 * sizeof(float));
+            assert(qwen4_ngram_read_hinted(&m, ids, 3, k, hinted));
+            assert(!memcmp(plain, hinted, 3 * H * 160 * sizeof(float)));
+        }
+        uint32_t bad[3 * H];
+        memcpy(bad, ids, sizeof(bad));
+        bad[2 * H + 3] = 1000;
+        assert(!qwen4_ngram_read_hinted(&m, bad, 3, 1, hinted) && errno == EINVAL);
+        free(plain); free(hinted);
+        g_ds4_shape = saved_shape;
+        g_ds4_qwen4_ple = saved_hash;
+    }
+#endif
     uint32_t invalid = 1000;
     assert(!qwen4_ngram_read(&m, &invalid, 1, out) && errno == EINVAL);
     assert(!qwen4_ngram_read(&m, rows, SIZE_MAX, out) && errno == EINVAL);
@@ -153,6 +243,6 @@ int main(void) {
         assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) != 0);
     }
     free(rows); free(out); unlink(path);
-    puts("Qwen BF16 n-grams: disk-only mapping, exact reads, batches and errors OK");
+    puts("Qwen BF16 n-grams: disk-only mapping, exact reads, batches, hints and errors OK");
     return 0;
 }
