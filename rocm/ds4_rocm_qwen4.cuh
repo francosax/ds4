@@ -816,6 +816,146 @@ __global__ void moe_mv_run_q2k(float *out, const float *x, const int *selected,
     }
 }
 
+/* Q4_K decode rows. A u32 of qs holds 8 values: its low nibbles are bytes
+ * k..k+3 of one 32-value sub-block, its high nibbles the same bytes of the
+ * next one, so a lane step reads one 16-byte block header (d, dmin and the
+ * packed 6-bit scales and minima), one u32 and two float4 of x. */
+struct q4k_unit { float scale[2], offset[2]; unsigned qs; };
+
+__device__ __forceinline__ q4k_unit q4k_load_unit(const char *row, unsigned unit) {
+    const cuda_block_q4_K *blk = (const cuda_block_q4_K *)row + unit / 32;
+    const unsigned ub = unit % 32, half = ub / 8, k = (ub % 8) * 4;
+    uint64_t lo, hi;
+    __builtin_memcpy(&lo, blk, 8);
+    __builtin_memcpy(&hi, (const char *)blk + 8, 8);
+    q4k_unit u;
+    __builtin_memcpy(&u.qs, blk->qs + half * 32 + k, 4);
+    const float d = qwen_f16_to_f32((uint16_t)lo), dm = qwen_f16_to_f32((uint16_t)(lo >> 16));
+    /* scales[i] is byte 4 + i of the header */
+#define Q4K_SC(i) ((unsigned)(((i) < 4 ? lo >> (8 * ((i) + 4)) : hi >> (8 * ((i) - 4))) & 255))
+    #pragma unroll
+    for (unsigned n = 0; n < 2; n++) {
+        const unsigned g = 2 * half + n;
+        unsigned sc, mn;
+        if (g < 4) { sc = Q4K_SC(g) & 63; mn = Q4K_SC(g + 4) & 63; }
+        else {
+            sc = (Q4K_SC(g + 4) & 15) | ((Q4K_SC(g - 4) >> 6) << 4);
+            mn = (Q4K_SC(g + 4) >> 4) | ((Q4K_SC(g) >> 6) << 4);
+        }
+        u.scale[n] = d * sc;
+        u.offset[n] = dm * mn;
+    }
+#undef Q4K_SC
+    return u;
+}
+
+/* Dot of the 8 values of a unit with x[base .. base+3] and x[base+32 .. base+35]. */
+__device__ __forceinline__ float q4k_unit_dot(const q4k_unit &u, const float *xb) {
+    const float4 x0 = *(const float4 *)xb, x1 = *(const float4 *)(xb + 32);
+    float acc = (u.scale[0] * (u.qs & 15) - u.offset[0]) * x0.x;
+    acc += (u.scale[0] * ((u.qs >> 8) & 15) - u.offset[0]) * x0.y;
+    acc += (u.scale[0] * ((u.qs >> 16) & 15) - u.offset[0]) * x0.z;
+    acc += (u.scale[0] * ((u.qs >> 24) & 15) - u.offset[0]) * x0.w;
+    acc += (u.scale[1] * ((u.qs >> 4) & 15) - u.offset[1]) * x1.x;
+    acc += (u.scale[1] * ((u.qs >> 12) & 15) - u.offset[1]) * x1.y;
+    acc += (u.scale[1] * ((u.qs >> 20) & 15) - u.offset[1]) * x1.z;
+    acc += (u.scale[1] * (u.qs >> 28) - u.offset[1]) * x1.w;
+    return acc;
+}
+
+/* Position in a row of the first value of a unit. */
+__device__ __forceinline__ unsigned q4k_unit_base(unsigned unit) {
+    const unsigned ub = unit % 32;
+    return (unit / 32) * 256 + (ub / 8) * 64 + (ub % 8) * 4;
+}
+
+/* Q4_K gate and up: one wave per output row, K/8 units per row and weight. */
+template<unsigned NT>
+__global__ void moe_mv_run_q4k(float *out, const float *x, const int *selected,
+        const char *w0, const char *w1, const char *sh0, const char *sh1,
+        unsigned NE, unsigned NS, unsigned K, unsigned M, uint64_t rb, uint64_t srb) {
+    const unsigned lane = threadIdx.x & 31, slot = blockIdx.y % (NS + 1), token = blockIdx.y / (NS + 1);
+    const unsigned row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int pairs[NT], e;
+    if (!moe_run_pairs<NT>(pairs, e, selected, slot, token, NE, NS) || row >= M) return;
+    float a[NT] = {}, b[NT] = {};
+    if (slot == NS) {
+        for (unsigned i = lane * 4; i < K; i += 128) {
+            #pragma unroll
+            for (unsigned t = 0; t < NT; t++) {
+                const float4 v = *(const float4 *)(x + (uint64_t)t * K + i);
+                a[t] += moe_q8_part(sh0 + (uint64_t)row * srb, i, v);
+                b[t] += moe_q8_part(sh1 + (uint64_t)row * srb, i, v);
+            }
+        }
+    } else if (e >= 0 && (unsigned)e < NE) {
+        const uint64_t off = ((uint64_t)e * M + row) * rb;
+        for (unsigned unit = lane; unit < K / 8; unit += 32) {
+            const q4k_unit u0 = q4k_load_unit(w0 + off, unit), u1 = q4k_load_unit(w1 + off, unit);
+            const unsigned base = q4k_unit_base(unit);
+            #pragma unroll
+            for (unsigned t = 0; t < NT; t++) if (pairs[t] >= 0) {
+                const float *xb = x + (uint64_t)t * K + base;
+                a[t] += q4k_unit_dot(u0, xb);
+                b[t] += q4k_unit_dot(u1, xb);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < NT; t++) if (pairs[t] >= 0) {
+        const float u = sum(a[t]), v = sum(b[t]);
+        if (!lane) out[(uint64_t)pairs[t] * M + row] = silu(u) * v;
+    }
+}
+
+/* Q4_K down: a wave owns four rows, K/8 units each. */
+template<unsigned NT>
+__global__ void moe_mv_run_q4k_down(float *out, const float *x, const int *selected,
+        const char *w0, const char *sh0,
+        unsigned NE, unsigned NS, unsigned K, unsigned M, uint64_t rb, uint64_t srb) {
+    const unsigned lane = threadIdx.x & 31, slot = blockIdx.y % (NS + 1), token = blockIdx.y / (NS + 1);
+    const unsigned row0 = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 4;
+    int pairs[NT], e;
+    if (!moe_run_pairs<NT>(pairs, e, selected, slot, token, NE, NS) || row0 >= M) return;
+    const float *xt[NT];
+    #pragma unroll
+    for (unsigned t = 0; t < NT; t++) xt[t] = x + (uint64_t)(pairs[t] >= 0 ? pairs[t] : 0) * K;
+    float a[NT][4] = {};
+    if (slot == NS) {
+        for (unsigned i = lane * 4; i < K; i += 128) {
+            #pragma unroll
+            for (unsigned t = 0; t < NT; t++) {
+                const float4 v = *(const float4 *)(xt[t] + i);
+                #pragma unroll
+                for (unsigned j = 0; j < 4; j++) if (row0 + j < M) a[t][j] += moe_q8_part(sh0 + (uint64_t)(row0 + j) * srb, i, v);
+            }
+        }
+    } else if (e >= 0 && (unsigned)e < NE) {
+        const char *r0 = w0 + ((uint64_t)e * M + row0) * rb;
+        const unsigned units = K / 8;
+        for (unsigned n = lane; n < 4 * units; n += 32) {
+            const unsigned r = n / units, unit = n % units;
+            if (row0 + r >= M) continue;
+            const q4k_unit u = q4k_load_unit(r0 + r * rb, unit);
+            const unsigned base = q4k_unit_base(unit);
+            #pragma unroll
+            for (unsigned t = 0; t < NT; t++) if (pairs[t] >= 0) {
+                const float part = q4k_unit_dot(u, xt[t] + base);
+                #pragma unroll
+                for (unsigned j = 0; j < 4; j++) a[t][j] += r == j ? part : 0.0f;
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < NT; t++) if (pairs[t] >= 0) {
+        #pragma unroll
+        for (unsigned j = 0; j < 4; j++) if (row0 + j < M) {
+            const float v = sum(a[t][j]);
+            if (!lane) out[(uint64_t)pairs[t] * M + row0 + j] = v;
+        }
+    }
+}
+
 static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         const char *w0, const char *w1, const char *s0, const char *s1,
         unsigned type, unsigned st, unsigned NE, unsigned T, unsigned NS, unsigned K, unsigned M, bool down) {
@@ -851,6 +991,22 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
             else moe_mv_reuse<39,true,2,1><<<grouped,32,0,0>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb,T);
             return launched();
         }
+    }
+    /* Q4_K rows of decode and MTP verification (after the Qwen3.8 reuse
+     * kernels above, which keep their shapes). */
+    if (ds4_rocm_is_gfx1151() && T <= 3 && st == 8 && type == 12 && !((uintptr_t)x&15) && !(K % 256) && !run_generic) {
+        if (!down) {
+            const dim3 runs((M+3)/4,(NS+1)*T);
+            if (T == 1) moe_mv_run_q4k<1><<<runs,128,0,0>>>(out,x,sel,w0,w1,s0,s1,NE,NS,K,M,rb,srb);
+            else if (T == 2) moe_mv_run_q4k<2><<<runs,128,0,0>>>(out,x,sel,w0,w1,s0,s1,NE,NS,K,M,rb,srb);
+            else moe_mv_run_q4k<3><<<runs,128,0,0>>>(out,x,sel,w0,w1,s0,s1,NE,NS,K,M,rb,srb);
+        } else {
+            const dim3 runs((M+15)/16,(NS+1)*T);
+            if (T == 1) moe_mv_run_q4k_down<1><<<runs,128,0,0>>>(out,x,sel,w0,s0,NE,NS,K,M,rb,srb);
+            else if (T == 2) moe_mv_run_q4k_down<2><<<runs,128,0,0>>>(out,x,sel,w0,s0,NE,NS,K,M,rb,srb);
+            else moe_mv_run_q4k_down<3><<<runs,128,0,0>>>(out,x,sel,w0,s0,NE,NS,K,M,rb,srb);
+        }
+        return launched();
     }
     const dim3 grid((M + 3) / 4, NS + (st != UINT_MAX), T);
 #define QWEN_MOE(TYPE) case TYPE: \
