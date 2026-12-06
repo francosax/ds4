@@ -116,6 +116,35 @@ int main(void) {
         r.ngram_fd = row_fd;
         model_close(&r);
         assert(!r.ngram_map && !r.ngram_map_bytes);
+        /* the background loader ends in the same state; closing stops it */
+        model_open(&r, path, false, false);
+        assert(model_qwen_ngrams_make_resident_background(&r, false) && r.ngram_loader_started);
+        assert(!model_qwen_ngrams_make_resident_background(&r, false));      /* only once */
+        assert(!model_qwen_ngrams_make_resident(&r, false, NULL));
+        for (int i = 0; i < 5000 && !model_ngram_map(&r); i++) usleep(1000);
+        assert(model_ngram_map(&r) && r.ngram_map_bytes == 320000 && !r.ngram_locked);
+        {
+            const int fd0 = r.ngram_fd;
+            r.ngram_fd = open("/dev/null", O_RDONLY);
+            assert(r.ngram_fd >= 0);
+            memset(out, 0xff, (size_t)N * 160 * sizeof(*out));
+            assert(qwen4_ngram_read(&r, rows, N, out));
+            for (size_t i = 0; i < N; i++) for (size_t c = 0; c < 160; c++) {
+                uint32_t bits;
+                memcpy(&bits, out + i*160+c, 4);
+                assert(bits == (uint32_t)value(rows[i], c) << 16);
+            }
+            close(r.ngram_fd);
+            r.ngram_fd = fd0;
+        }
+        model_close(&r);
+        assert(!r.ngram_map && !r.ngram_loader_started);
+        /* a loader told to stop before it starts leaves the disk path */
+        model_open(&r, path, false, false);
+        r.ngram_loader_stop = 1;
+        assert(!model_qwen_ngrams_load(&r, false, &r.ngram_loader_stop, NULL) && errno == ECANCELED);
+        assert(!model_ngram_map(&r) && qwen4_ngram_read(&r, rows, 16, out));
+        model_close(&r);
         /* pinning a table this small is within any RLIMIT_MEMLOCK */
         model_open(&r, path, false, false);
         assert(model_qwen_ngrams_make_resident(&r, true, NULL) && r.ngram_locked);

@@ -2455,11 +2455,19 @@ typedef struct ds4_model {
 
     int ngram_fd;
     const ds4_tensor *ngram_tensor;
-    /* optional in-memory view of the table (DS4_QWEN4_NGRAM_RESIDENT) */
+    /* optional in-memory view of the table (DS4_QWEN4_NGRAM_RESIDENT); a
+     * background loader publishes ngram_map last: read it with model_ngram_map */
     const uint8_t *ngram_map;
     uint64_t ngram_map_bytes;
     bool ngram_locked;
+    pthread_t ngram_loader;
+    bool ngram_loader_started, ngram_loader_lock;
+    int ngram_loader_stop;
 } ds4_model;
+
+static inline const uint8_t *model_ngram_map(const ds4_model *m) {
+    return __atomic_load_n(&m->ngram_map, __ATOMIC_ACQUIRE);
+}
 
 static uint64_t scalar_value_size(uint32_t type) {
     switch (type) {
@@ -2682,6 +2690,10 @@ static bool model_get_array(const ds4_model *m, const char *key, ds4_array_ref *
 
 static void model_close(ds4_model *m) {
     if (!m) return;
+    if (m->ngram_loader_started) {
+        __atomic_store_n(&m->ngram_loader_stop, 1, __ATOMIC_RELAXED);
+        pthread_join(m->ngram_loader, NULL);
+    }
     if (m->ngram_map) munmap((void *)m->ngram_map, (size_t)m->ngram_map_bytes);
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
     free(m->kv);
@@ -2938,12 +2950,20 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
  * otherwise costs an SSD read.  Unpinned pages stay in the page cache and can
  * still be reclaimed under memory pressure.  Returns false, leaving the disk
  * path in place, when the table cannot be mapped or read. */
-static bool model_qwen_ngrams_make_resident(ds4_model *m, bool lock, double *seconds) {
+static bool model_qwen_ngrams_can_map(const ds4_model *m) {
     const ds4_tensor *t = m ? m->ngram_tensor : NULL;
-    if (!t || m->fd < 0 || m->ngram_map) return false;
+    if (!t || m->fd < 0 || model_ngram_map(m)) return false;
     const long page = sysconf(_SC_PAGESIZE);
-    if (page <= 0 || t->abs_offset % (uint64_t)page || t->bytes > m->file_size - t->abs_offset ||
-        t->bytes > SIZE_MAX) return false;
+    return page > 0 && t->abs_offset % (uint64_t)page == 0 && t->bytes <= m->file_size - t->abs_offset &&
+           t->bytes <= SIZE_MAX;
+}
+
+/* `stop`, when given, is polled between 256 MiB steps: a set flag abandons
+ * the load with ECANCELED. */
+static bool model_qwen_ngrams_load(ds4_model *m, bool lock, const int *stop, double *seconds) {
+    if (!model_qwen_ngrams_can_map(m)) { errno = EINVAL; return false; }
+    const ds4_tensor *t = m->ngram_tensor;
+    const long page = sysconf(_SC_PAGESIZE);
     const double t0 = now_sec();
     /* the main descriptor: the row descriptor is advised RANDOM, which turns
      * readahead off for the pages faulted through it */
@@ -2954,11 +2974,18 @@ static bool model_qwen_ngrams_make_resident(ds4_model *m, bool lock, double *sec
     volatile uint8_t sink = 0;
     for (uint64_t off = 0; off < t->bytes; off += step) {
         const uint64_t n = t->bytes - off < step ? t->bytes - off : step;
+        if (stop && __atomic_load_n(stop, __ATOMIC_RELAXED)) {
+            munmap(map, (size_t)t->bytes);
+            errno = ECANCELED;
+            return false;
+        }
         bool populated = false;
 #if defined(MADV_POPULATE_READ)
         populated = madvise((void *)(p + off), (size_t)n, MADV_POPULATE_READ) == 0;
         if (!populated && errno != EINVAL) {      /* an I/O error, not an old kernel */
+            const int saved = errno;
             munmap(map, (size_t)t->bytes);
+            errno = saved;
             return false;
         }
 #endif
@@ -2976,10 +3003,41 @@ static bool model_qwen_ngrams_make_resident(ds4_model *m, bool lock, double *sec
         }
         if (!locked) (void)munlock(p, (size_t)t->bytes);
     }
-    m->ngram_map = p;
     m->ngram_map_bytes = t->bytes;
     m->ngram_locked = locked;
+    __atomic_store_n(&m->ngram_map, p, __ATOMIC_RELEASE);     /* readers switch to the map from here */
     if (seconds) *seconds = now_sec() - t0;
+    return true;
+}
+
+static bool model_qwen_ngrams_make_resident(ds4_model *m, bool lock, double *seconds) {
+    if (!m || m->ngram_loader_started) return false;
+    return model_qwen_ngrams_load(m, lock, NULL, seconds);
+}
+
+static void *model_qwen_ngrams_loader(void *arg) {
+    ds4_model *m = arg;
+    double seconds = 0.0;
+    if (model_qwen_ngrams_load(m, m->ngram_loader_lock, &m->ngram_loader_stop, &seconds)) {
+        fprintf(stderr, "ds4: Qwen BF16 n-grams: resident after %.1f s in the background, %s\n", seconds,
+                m->ngram_locked ? "locked in memory" :
+                m->ngram_loader_lock ? "not locked (raise RLIMIT_MEMLOCK to pin it)" : "not locked");
+    } else if (errno != ECANCELED) {
+        fprintf(stderr, "ds4: Qwen BF16 n-grams: cannot keep the table resident (%s); disk reads only\n",
+                strerror(errno));
+    }
+    return NULL;
+}
+
+/* The same in a thread: the caller goes on with disk reads, which find more
+ * and more of the table in the page cache, and switches to the map when the
+ * whole table is in.  model_close stops and joins the loader. */
+static bool model_qwen_ngrams_make_resident_background(ds4_model *m, bool lock) {
+    if (!model_qwen_ngrams_can_map(m) || m->ngram_loader_started) return false;
+    m->ngram_loader_lock = lock;
+    m->ngram_loader_stop = 0;
+    if (pthread_create(&m->ngram_loader, NULL, model_qwen_ngrams_loader, m) != 0) return false;
+    m->ngram_loader_started = true;
     return true;
 }
 
@@ -59172,8 +59230,9 @@ static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
     const uint32_t bytes = (uint32_t)t->dim[0] * 2u;
     const uint64_t offset = t->abs_offset + (uint64_t)row * bytes;
     uint32_t done = 0;
-    if (m->ngram_map) {
-        memcpy(raw, m->ngram_map + (uint64_t)row * bytes, bytes);
+    const uint8_t *map = model_ngram_map(m);
+    if (map) {
+        memcpy(raw, map + (uint64_t)row * bytes, bytes);
         done = bytes;
     }
     while (done < bytes) {
@@ -59204,7 +59263,7 @@ static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
  * costs one syscall. */
 static void qwen4_ngram_advise(const ds4_model *m, uint32_t row) {
 #if !defined(__APPLE__) && defined(POSIX_FADV_WILLNEED)
-    if (m->ngram_map) return;       /* resident: nothing to queue */
+    if (model_ngram_map(m)) return;     /* resident: nothing to queue */
     const uint64_t bytes = m->ngram_tensor->dim[0] * 2u;
     (void)posix_fadvise(m->ngram_fd, (off_t)(m->ngram_tensor->abs_offset + (uint64_t)row * bytes),
                         (off_t)bytes, POSIX_FADV_WILLNEED);
@@ -59408,7 +59467,7 @@ static DS4_MAYBE_UNUSED bool qwen4_ngram_hint_enabled(const ds4_model *m) {
 #else
     static int off = -1;
     if (off < 0) off = getenv("DS4_QWEN4_NO_NGRAM_HINT") != NULL;
-    return !off && m->ngram_tensor && m->ngram_fd >= 0 && !m->ngram_map;
+    return !off && m->ngram_tensor && m->ngram_fd >= 0 && !model_ngram_map(m);
 #endif
 }
 
@@ -73133,9 +73192,16 @@ static int ds4_engine_open_internal(ds4_engine **out,
         const char *resident = getenv("DS4_QWEN4_NGRAM_RESIDENT");
         double seconds = 0.0;
         if (resident && resident[0] && strcmp(resident, "0") != 0) {
-            /* "1": read in and pin if allowed; "nolock": read in only */
-            const bool lock = strcmp(resident, "nolock") != 0;
-            if (model_qwen_ngrams_make_resident(&e->model, lock, &seconds)) {
+            /* "1": read in and pin if allowed; "nolock": read in only;
+             * "bg" (also "bg,nolock"): the same in a background thread */
+            const bool lock = strstr(resident, "nolock") == NULL;
+            if (strstr(resident, "bg")) {
+                if (model_qwen_ngrams_make_resident_background(&e->model, lock)) {
+                    fprintf(stderr, "ds4: Qwen BF16 n-grams: %.2f GiB, disk reads while the table loads in the background\n", gib);
+                } else {
+                    fprintf(stderr, "ds4: Qwen BF16 n-grams: %.2f GiB, cannot keep the table resident; disk reads only\n", gib);
+                }
+            } else if (model_qwen_ngrams_make_resident(&e->model, lock, &seconds)) {
                 fprintf(stderr, "ds4: Qwen BF16 n-grams: %.2f GiB resident, read in %.1f s, %s\n", gib, seconds,
                         e->model.ngram_locked ? "locked in memory" :
                         lock ? "not locked (raise RLIMIT_MEMLOCK to pin it)" : "not locked");
