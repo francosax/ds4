@@ -1631,60 +1631,80 @@ __global__ void matvec_f32_prefetch(float*out,const char*w,const float*x,unsigne
  }
 }
 
-/* Few long rows at one token: a wave per row keeps most of the GPU idle and
- * walks each row serially. SPLIT waves share a row, each a contiguous
- * K/SPLIT slice (K a multiple of 128*SPLIT), and add their partial sums. */
-template<unsigned SPLIT>
+/* Few long rows at decode and MTP verification (one to three tokens): a wave
+ * per row keeps most of the GPU idle and walks each row serially. SPLIT waves
+ * share a row, each a contiguous K/SPLIT slice (K a multiple of 128*SPLIT),
+ * and add their partial sums. Every token row sees the same operation order. */
+template<unsigned SPLIT, unsigned ROWS>
 __global__ void matvec_q8_split(float *out, const char *w, const float *x,
-        unsigned K, unsigned M, uint64_t stride) {
-    __shared__ float part[SPLIT];
+        unsigned T, unsigned K, unsigned M, uint64_t stride) {
+    __shared__ float part[ROWS][SPLIT];
     const unsigned row = blockIdx.x, wave = threadIdx.x/32, lane = threadIdx.x&31;
     const char *wr = w+(uint64_t)row*stride;
     const unsigned seg = K/SPLIT, end = (wave+1)*seg;
-    float acc = 0;
+    float acc[ROWS] = {};
     for (unsigned i = wave*seg+lane*4; i < end; i += 128) {
         const char *b = wr+(i/32)*34;
         const float scale = __half2float(*(const __half *)b);
         const uint16_t *q = (const uint16_t *)(b+2+i%32);
         const unsigned q01 = q[0], q23 = q[1];
-        const float4 v = *(const float4 *)(x+i);
-        float p = (float)(int8_t)q01*v.x;
-        p += (float)(int8_t)(q01>>8)*v.y;
-        p += (float)(int8_t)q23*v.z;
-        p += (float)(int8_t)(q23>>8)*v.w;
-        acc += p*scale;
+        #pragma unroll
+        for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+            const float4 v = *(const float4 *)(x+(uint64_t)t*K+i);
+            float p = (float)(int8_t)q01*v.x;
+            p += (float)(int8_t)(q01>>8)*v.y;
+            p += (float)(int8_t)q23*v.z;
+            p += (float)(int8_t)(q23>>8)*v.w;
+            acc[t] += p*scale;
+        }
     }
-    acc = sum(acc);
-    if (!lane) part[wave] = acc;
+    #pragma unroll
+    for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+        const float v = sum(acc[t]);
+        if (!lane) part[t][wave] = v;
+    }
     __syncthreads();
     if (!threadIdx.x) {
-        float r = 0;
         #pragma unroll
-        for (unsigned j = 0; j < SPLIT; j++) r += part[j];
-        out[row] = r;
+        for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+            float r = 0;
+            #pragma unroll
+            for (unsigned j = 0; j < SPLIT; j++) r += part[t][j];
+            out[(uint64_t)t*M+row] = r;
+        }
     }
 }
 
-template<unsigned SPLIT>
+template<unsigned SPLIT, unsigned ROWS>
 __global__ void matvec_f32_split(float *out, const char *w, const float *x,
-        unsigned K, unsigned M, uint64_t stride) {
-    __shared__ float part[SPLIT];
+        unsigned T, unsigned K, unsigned M, uint64_t stride) {
+    __shared__ float part[ROWS][SPLIT];
     const unsigned row = blockIdx.x, wave = threadIdx.x/32, lane = threadIdx.x&31;
     const float *wr = (const float *)(w+(uint64_t)row*stride);
     const unsigned seg = K/SPLIT, end = (wave+1)*seg;
-    float acc = 0;
+    float acc[ROWS] = {};
     for (unsigned i = wave*seg+lane*4; i < end; i += 128) {
-        const float4 a = *(const float4 *)(wr+i), v = *(const float4 *)(x+i);
-        acc += a.x*v.x; acc += a.y*v.y; acc += a.z*v.z; acc += a.w*v.w;
+        const float4 a = *(const float4 *)(wr+i);
+        #pragma unroll
+        for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+            const float4 v = *(const float4 *)(x+(uint64_t)t*K+i);
+            acc[t] += a.x*v.x; acc[t] += a.y*v.y; acc[t] += a.z*v.z; acc[t] += a.w*v.w;
+        }
     }
-    acc = sum(acc);
-    if (!lane) part[wave] = acc;
+    #pragma unroll
+    for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+        const float v = sum(acc[t]);
+        if (!lane) part[t][wave] = v;
+    }
     __syncthreads();
     if (!threadIdx.x) {
-        float r = 0;
         #pragma unroll
-        for (unsigned j = 0; j < SPLIT; j++) r += part[j];
-        out[row] = r;
+        for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+            float r = 0;
+            #pragma unroll
+            for (unsigned j = 0; j < SPLIT; j++) r += part[t][j];
+            out[(uint64_t)t*M+row] = r;
+        }
     }
 }
 
@@ -1693,16 +1713,21 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     const dim3 grid((M + 3) / 4, T);
     const uint64_t stride = row_bytes(type, K);
     if (!stride) return 0;
-    /* Qwen4-35B decode: Q8_0 hyper-connection down (8192 -> 256), F32 router
-     * (2048 -> 256) and GDN gates (2048 -> 32). Measured on gfx1151 in the
-     * model: 24.6 -> 12.1, 21.5 -> 10.3 and 8.2 -> 2.3 us per launch. */
-    if (T == 1 && ds4_rocm_is_gfx1151() && !((uintptr_t)x&15)) {
+    /* Qwen4-35B decode and MTP verification rows: Q8_0 hyper-connection down
+     * (8192 -> 256), F32 router (2048 -> 256) and GDN gates (2048 -> 32).
+     * One token on gfx1151 in the model: 24.6 -> 12.1, 21.5 -> 10.3 and
+     * 8.2 -> 2.3 us per launch. */
+    if (T <= 3 && ds4_rocm_is_gfx1151() && !((uintptr_t)x&15)) {
         if (type == 8 && M == 256 && K == 8192) {
-            matvec_q8_split<4><<<M,128,0,0>>>(out,w,x,K,M,stride);
+            if (T == 1) matvec_q8_split<4,1><<<M,128,0,0>>>(out,w,x,T,K,M,stride);
+            else if (T == 2) matvec_q8_split<4,2><<<M,128,0,0>>>(out,w,x,T,K,M,stride);
+            else matvec_q8_split<4,3><<<M,128,0,0>>>(out,w,x,T,K,M,stride);
             return launched();
         }
         if (type == 0 && K == 2048 && (M == 256 || M == 32) && !((uintptr_t)w&15)) {
-            matvec_f32_split<16><<<M,512,0,0>>>(out,w,x,K,M,stride);
+            if (T == 1) matvec_f32_split<16,1><<<M,512,0,0>>>(out,w,x,T,K,M,stride);
+            else if (T == 2) matvec_f32_split<16,2><<<M,512,0,0>>>(out,w,x,T,K,M,stride);
+            else matvec_f32_split<16,3><<<M,512,0,0>>>(out,w,x,T,K,M,stride);
             return launched();
         }
     }

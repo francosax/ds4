@@ -3625,25 +3625,27 @@ static void test_dense_mm_large(arena_t *a, uint32_t wtype) {
 }
 #endif
 
-/* One-token F32 projection against a double reference (the split-row decode
- * kernels of the router and of the GDN gates). */
-static void test_dense_f32_row(arena_t *a, uint32_t in_dim, uint32_t rows) {
+/* F32 projection of T token rows against a double reference (the split-row
+ * kernels of the router and of the GDN gates, decode and MTP verification). */
+static void test_dense_f32_rows(arena_t *a, uint32_t in_dim, uint32_t rows, uint32_t T) {
     double *sh = NULL;
     const uint64_t off = arena_f32(a, (uint64_t)rows * in_dim, &sh, -0.05f, 0.05f);
-    float *x = rand_vec(in_dim, 1.0f);
-    double *ref = malloc(rows * sizeof(double));
-    require_ok(ref != NULL, "dense f32 row allocation");
-    for (uint32_t r = 0; r < rows; r++) {
-        double v = 0;
-        for (uint32_t i = 0; i < in_dim; i++) v += sh[(uint64_t)r * in_dim + i] * (double)x[i];
-        ref[r] = v;
+    float *x = rand_vec((uint64_t)T * in_dim, 1.0f);
+    double *ref = malloc((uint64_t)T * rows * sizeof(double));
+    require_ok(ref != NULL, "dense f32 rows allocation");
+    for (uint32_t t = 0; t < T; t++) {
+        for (uint32_t r = 0; r < rows; r++) {
+            double v = 0;
+            for (uint32_t i = 0; i < in_dim; i++) v += sh[(uint64_t)r * in_dim + i] * (double)x[(uint64_t)t * in_dim + i];
+            ref[(uint64_t)t * rows + r] = v;
+        }
     }
-    ds4_gpu_tensor *gx = upload(x, in_dim), *go = upload(NULL, rows);
-    require_ok(ds4_gpu_qwen4_dense_mm_tensor(go, gx, a->base, a->size, off, 0u, 1u, in_dim, rows),
-               "dense f32 row projection");
+    ds4_gpu_tensor *gx = upload(x, (uint64_t)T * in_dim), *go = upload(NULL, (uint64_t)T * rows);
+    require_ok(ds4_gpu_qwen4_dense_mm_tensor(go, gx, a->base, a->size, off, 0u, T, in_dim, rows),
+               "dense f32 rows projection");
     char name[64];
-    snprintf(name, sizeof(name), "dense f32 %u -> %u T=1", in_dim, rows);
-    check_tensor(name, go, ref, rows, 1e-5);
+    snprintf(name, sizeof(name), "dense f32 %u -> %u T=%u", in_dim, rows, T);
+    check_tensor(name, go, ref, (uint64_t)T * rows, 1e-5);
     ds4_gpu_tensor_free(go); ds4_gpu_tensor_free(gx);
     free(ref); free(x); free(sh);
 }
@@ -3658,9 +3660,12 @@ static void test_qwen4_35b_shapes(arena_t *a) {
     test_hc(a, 2048, 256, 3, 1u);
     test_hc(a, 2048, 256, 1, 0u);
     test_hc(a, 2048, 256, 2, 8u);
-    test_hc(a, 2048, 256, 1, 8u);          /* one token: the split-row Q8_0 down projection */
-    test_dense_f32_row(a, 2048, 256);      /* router */
-    test_dense_f32_row(a, 2048, 32);       /* GDN gates */
+    test_hc(a, 2048, 256, 1, 8u);          /* split-row Q8_0 down projection: decode, */
+    test_hc(a, 2048, 256, 3, 8u);          /* and MTP verification rows (T = 2 above) */
+    for (uint32_t T = 1; T <= 3u; T++) {
+        test_dense_f32_rows(a, 2048, 256, T);   /* router */
+        test_dense_f32_rows(a, 2048, 32, T);    /* GDN gates */
+    }
     test_gdn(a, 16, 32, 128, 5);
     test_gdn(a, 16, 32, 128, 40);
     test_ple(a, 2048, 3);
