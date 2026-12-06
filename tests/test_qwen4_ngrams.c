@@ -94,6 +94,34 @@ int main(void) {
     }
     thread_budget = -1;
 #endif
+    /* the resident view returns the same rows without touching the row descriptor */
+    {
+        ds4_model r;
+        model_open(&r, path, false, false);
+        double seconds = -1.0;
+        assert(model_qwen_ngrams_make_resident(&r, false, &seconds));
+        assert(r.ngram_map && r.ngram_map_bytes == 320000 && !r.ngram_locked && seconds >= 0.0);
+        assert(!model_qwen_ngrams_make_resident(&r, false, NULL));      /* only once */
+        const int row_fd = r.ngram_fd;
+        r.ngram_fd = open("/dev/null", O_RDONLY);       /* a disk read would now come back short */
+        assert(r.ngram_fd >= 0);
+        memset(out, 0xff, (size_t)N * 160 * sizeof(*out));
+        assert(qwen4_ngram_read(&r, rows, N, out));
+        for (size_t i = 0; i < N; i++) for (size_t c = 0; c < 160; c++) {
+            uint32_t bits;
+            memcpy(&bits, out + i*160+c, 4);
+            assert(bits == (uint32_t)value(rows[i], c) << 16);
+        }
+        close(r.ngram_fd);
+        r.ngram_fd = row_fd;
+        model_close(&r);
+        assert(!r.ngram_map && !r.ngram_map_bytes);
+        /* pinning a table this small is within any RLIMIT_MEMLOCK */
+        model_open(&r, path, false, false);
+        assert(model_qwen_ngrams_make_resident(&r, true, NULL) && r.ngram_locked);
+        assert(qwen4_ngram_read(&r, rows, 16, out));
+        model_close(&r);
+    }
     uint32_t invalid = 1000;
     assert(!qwen4_ngram_read(&m, &invalid, 1, out) && errno == EINVAL);
     assert(!qwen4_ngram_read(&m, rows, SIZE_MAX, out) && errno == EINVAL);

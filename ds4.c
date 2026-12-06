@@ -2455,6 +2455,10 @@ typedef struct ds4_model {
 
     int ngram_fd;
     const ds4_tensor *ngram_tensor;
+    /* optional in-memory view of the table (DS4_QWEN4_NGRAM_RESIDENT) */
+    const uint8_t *ngram_map;
+    uint64_t ngram_map_bytes;
+    bool ngram_locked;
 } ds4_model;
 
 static uint64_t scalar_value_size(uint32_t type) {
@@ -2678,6 +2682,7 @@ static bool model_get_array(const ds4_model *m, const char *key, ds4_array_ref *
 
 static void model_close(ds4_model *m) {
     if (!m) return;
+    if (m->ngram_map) munmap((void *)m->ngram_map, (size_t)m->ngram_map_bytes);
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
     free(m->kv);
     free(m->tensors);
@@ -2925,6 +2930,57 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
     m->size = table->abs_offset;
     m->ngram_fd = fd;
     m->ngram_tensor = table;
+}
+
+/* Keep the Qwen n-gram table in memory instead of reading rows from disk:
+ * map it, read it all in, and pin it when RLIMIT_MEMLOCK allows.  Worth it
+ * only where the table fits beside the model (Qwen4-35B: 38 GiB); a cold row
+ * otherwise costs an SSD read.  Unpinned pages stay in the page cache and can
+ * still be reclaimed under memory pressure.  Returns false, leaving the disk
+ * path in place, when the table cannot be mapped or read. */
+static bool model_qwen_ngrams_make_resident(ds4_model *m, bool lock, double *seconds) {
+    const ds4_tensor *t = m ? m->ngram_tensor : NULL;
+    if (!t || m->fd < 0 || m->ngram_map) return false;
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || t->abs_offset % (uint64_t)page || t->bytes > m->file_size - t->abs_offset ||
+        t->bytes > SIZE_MAX) return false;
+    const double t0 = now_sec();
+    /* the main descriptor: the row descriptor is advised RANDOM, which turns
+     * readahead off for the pages faulted through it */
+    void *map = mmap(NULL, (size_t)t->bytes, PROT_READ, MAP_SHARED, m->fd, (off_t)t->abs_offset);
+    if (map == MAP_FAILED) return false;
+    const uint8_t *p = map;
+    const uint64_t step = UINT64_C(256) << 20;
+    volatile uint8_t sink = 0;
+    for (uint64_t off = 0; off < t->bytes; off += step) {
+        const uint64_t n = t->bytes - off < step ? t->bytes - off : step;
+        bool populated = false;
+#if defined(MADV_POPULATE_READ)
+        populated = madvise((void *)(p + off), (size_t)n, MADV_POPULATE_READ) == 0;
+        if (!populated && errno != EINVAL) {      /* an I/O error, not an old kernel */
+            munmap(map, (size_t)t->bytes);
+            return false;
+        }
+#endif
+        if (!populated) {
+            for (uint64_t i = 0; i < n; i += (uint64_t)page) sink ^= p[off + i];
+        }
+    }
+    (void)sink;
+    bool locked = false;
+    if (lock) {
+        locked = true;
+        for (uint64_t off = 0; off < t->bytes && locked; off += step) {
+            const uint64_t n = t->bytes - off < step ? t->bytes - off : step;
+            if (mlock(p + off, (size_t)n) != 0) locked = false;
+        }
+        if (!locked) (void)munlock(p, (size_t)t->bytes);
+    }
+    m->ngram_map = p;
+    m->ngram_map_bytes = t->bytes;
+    m->ngram_locked = locked;
+    if (seconds) *seconds = now_sec() - t0;
+    return true;
 }
 
 /* Open and map the GGUF once.  Metal needs a shared mapping for no-copy
@@ -59116,6 +59172,10 @@ static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
     const uint32_t bytes = (uint32_t)t->dim[0] * 2u;
     const uint64_t offset = t->abs_offset + (uint64_t)row * bytes;
     uint32_t done = 0;
+    if (m->ngram_map) {
+        memcpy(raw, m->ngram_map + (uint64_t)row * bytes, bytes);
+        done = bytes;
+    }
     while (done < bytes) {
         ssize_t n = pread(m->ngram_fd, raw + done, bytes - done, (off_t)(offset + done));
         if (n < 0 && errno == EINTR) continue;
@@ -59144,6 +59204,7 @@ static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
  * costs one syscall. */
 static void qwen4_ngram_advise(const ds4_model *m, uint32_t row) {
 #if !defined(__APPLE__) && defined(POSIX_FADV_WILLNEED)
+    if (m->ngram_map) return;       /* resident: nothing to queue */
     const uint64_t bytes = m->ngram_tensor->dim[0] * 2u;
     (void)posix_fadvise(m->ngram_fd, (off_t)(m->ngram_tensor->abs_offset + (uint64_t)row * bytes),
                         (off_t)bytes, POSIX_FADV_WILLNEED);
@@ -72933,8 +72994,23 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
 #endif
     if (e->model.ngram_tensor) {
-        fprintf(stderr, "ds4: Qwen BF16 n-grams: %.2f GiB, disk reads only\n",
-                (double)e->model.ngram_tensor->bytes / (1024.0 * 1024.0 * 1024.0));
+        const double gib = (double)e->model.ngram_tensor->bytes / (1024.0 * 1024.0 * 1024.0);
+        const char *resident = getenv("DS4_QWEN4_NGRAM_RESIDENT");
+        double seconds = 0.0;
+        if (resident && resident[0] && strcmp(resident, "0") != 0) {
+            /* "1": read in and pin if allowed; "nolock": read in only */
+            const bool lock = strcmp(resident, "nolock") != 0;
+            if (model_qwen_ngrams_make_resident(&e->model, lock, &seconds)) {
+                fprintf(stderr, "ds4: Qwen BF16 n-grams: %.2f GiB resident, read in %.1f s, %s\n", gib, seconds,
+                        e->model.ngram_locked ? "locked in memory" :
+                        lock ? "not locked (raise RLIMIT_MEMLOCK to pin it)" : "not locked");
+            } else {
+                fprintf(stderr, "ds4: Qwen BF16 n-grams: %.2f GiB, cannot keep the table resident (%s); disk reads only\n",
+                        gib, strerror(errno));
+            }
+        } else {
+            fprintf(stderr, "ds4: Qwen BF16 n-grams: %.2f GiB, disk reads only\n", gib);
+        }
     }
     if (e->vision_ready && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) {
         for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
