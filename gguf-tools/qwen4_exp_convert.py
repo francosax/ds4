@@ -11,11 +11,17 @@ retain their original BF16 bytes at the end of the file for disk-only reads.
 Needs a llama.cpp master checkout (--llama-cpp or $LLAMA_CPP) and a Python
 with torch, safetensors and transformers.  The output is written to
 <out>.incomplete and renamed when complete.
+
+Q4_K experts: gguf-py releases that can read Q4_K but not write it get the
+block quantizer of gguf-tools/quants.c (make -C gguf-tools quants-shared),
+without an importance matrix.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import ctypes
 import json
 import logging
 import os
@@ -37,6 +43,49 @@ def source_repository(src: Path, given: str | None) -> str:
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", given):
         sys.exit("--source-repository must be an owner/name Hugging Face id")
     return given
+
+
+def native_block_quantizer(library: Path, qtype: int, block_size: int, type_size: int, threads: int):
+    """quantize_blocks() for a gguf-py quant class, backed by libds4quants.
+
+    Takes float32 blocks [n, block_size] and returns uint8 [n, type_size]. Blocks
+    are independent, so they are split across threads (ctypes drops the GIL).
+    """
+    import numpy as np
+    if not library.is_file():
+        sys.exit(f"quantizer library not found: {library}; run make -C gguf-tools quants-shared")
+    lib = ctypes.CDLL(os.fspath(library.resolve()))
+    lib.ds4q_can_quantize.argtypes = [ctypes.c_int]
+    lib.ds4q_can_quantize.restype = ctypes.c_bool
+    lib.ds4q_row_size.argtypes = [ctypes.c_int, ctypes.c_int64]
+    lib.ds4q_row_size.restype = ctypes.c_size_t
+    lib.ds4q_quantize_chunk.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_void_p,
+                                        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                                        ctypes.POINTER(ctypes.c_float)]
+    lib.ds4q_quantize_chunk.restype = ctypes.c_size_t
+    if not lib.ds4q_can_quantize(qtype) or lib.ds4q_row_size(qtype, block_size) != type_size:
+        sys.exit(f"{library} does not quantize GGML type {qtype} in {type_size}-byte blocks")
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, threads))
+
+    def quantize_blocks(blocks):
+        src = np.ascontiguousarray(blocks, dtype="<f4").reshape(-1, block_size)
+        if not np.all(np.isfinite(src)):
+            raise ValueError("block quantization input contains NaN or infinity")
+        n = src.shape[0]
+        out = np.empty((n, type_size), dtype=np.uint8)
+
+        def run(lo, hi):
+            written = lib.ds4q_quantize_chunk(
+                qtype, src[lo:hi].ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                out[lo:hi].ctypes.data_as(ctypes.c_void_p), 0, hi - lo, block_size, None)
+            if written != (hi - lo) * type_size:
+                raise ValueError(f"native quantizer wrote {written} bytes for {hi - lo} blocks")
+
+        step = max(1, -(-n // max(1, threads)))
+        list(pool.map(lambda lo: run(lo, min(n, lo + step)), range(0, n, step)))
+        return out
+
+    return quantize_blocks
 
 
 def main() -> None:
@@ -61,6 +110,10 @@ def main() -> None:
     ap.add_argument("--no-mtp", action="store_true", help="drop the MTP block (stock llama.cpp compatible)")
     ap.add_argument("--llama-cpp", default=os.environ.get("LLAMA_CPP", os.path.expanduser("~/repo/llama.cpp")),
                     help="llama.cpp checkout with conversion/qwen4exp.py (default: $LLAMA_CPP or ~/repo/llama.cpp)")
+    ap.add_argument("--quant-library", default=str(Path(__file__).with_name(
+                        "libds4quants.dylib" if sys.platform == "darwin" else "libds4quants.so")),
+                    help="DS4 block quantizer, used for Q4_K when gguf-py cannot write it")
+    ap.add_argument("--threads", type=int, default=os.cpu_count() or 1, help="threads of the DS4 block quantizer")
     ap.add_argument("--dry-run", action="store_true", help="plan the tensor types without writing")
     ap.add_argument("--verbose", action="store_true", help="pass --verbose to the llama.cpp converter")
     args = ap.parse_args()
@@ -87,6 +140,13 @@ def main() -> None:
     indexer_t = type_of[args.indexer or ("f32" if all_f32 else "bf16")]
     token_embd_t = type_of[args.token_embd] if args.token_embd else None
     keep_mtp = not args.no_mtp
+
+    # gguf-py reads Q4_K before it can write it: use the DS4 block quantizer then
+    # (also in a dry run, so a missing library shows up before the real conversion)
+    q4k = gguf.quants.Q4_K
+    if Q.Q4_K in (experts_t, experts_down_t) and "quantize_blocks" not in vars(q4k):
+        q4k.quantize_blocks = staticmethod(native_block_quantizer(
+            Path(args.quant_library), int(Q.Q4_K), q4k.block_size, q4k.type_size, args.threads))
 
     # the upstream arch table lacks the nextn tensors; the mixin renames mtp.* onto them
     arch_list = gguf.MODEL_TENSORS[gguf.MODEL_ARCH.QWEN4EXP]
