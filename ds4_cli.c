@@ -367,6 +367,7 @@ static bool is_rendered_chat_prompt(const char *prompt) {
         "<|user|>",
         "<|assistant|>",
         "<|observation|>",
+        "<|im_start|>",
     };
     if (!prompt) return false;
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
@@ -1682,7 +1683,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
         repl_chat_trim_images(chat, rollback_images);
         ds4_session_invalidate(chat->session);
     } else if (repl_chat_assistant_turn_uses_eos(engine)) {
-        ds4_tokens_push(&chat->transcript, ds4_token_eos(engine));
+        ds4_chat_append_assistant_turn_end(engine, &chat->transcript);
     }
 
     const double prefill_s = t_prefill1 - t_prefill0;

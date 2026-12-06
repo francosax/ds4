@@ -45550,6 +45550,14 @@ void ds4_chat_append_assistant_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_thi
                    e->vocab.think_start_id : e->vocab.think_end_id);
 }
 
+void ds4_chat_append_assistant_turn_end(ds4_engine *e, ds4_tokens *tokens) {
+    if (ds4_model_is_qwen4()) {
+        qwen4_chat_close(&e->vocab, tokens);
+        return;
+    }
+    token_vec_push(tokens, e->vocab.eos_id);
+}
+
 static void dump_tokens_fp(FILE *fp, const ds4_vocab *vocab, const token_vec *tokens) {
     fprintf(fp, "[");
     for (int i = 0; i < tokens->len; i++) {

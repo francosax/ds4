@@ -691,6 +691,56 @@ static void test_tool_contracts(void) {
     }
 }
 
+static void test_qwen4_35b_system_text(void) {
+    /* first system turn: effort, blank line, the template's tools block with
+     * each schema re-spaced as json.dumps and wrapped as data; then the
+     * instructions and the -sys text as separate system turns */
+    char *text = agent_build_qwen4_35b_system_text(DS4_THINK_NONE, false, false, "Be\xfe terse\xff.");
+    const char head[] =
+        "<|im_start|>system\n" DS4_CHAT_DATA_OPEN "Reasoning effort is set to off." DS4_CHAT_DATA_CLOSE "\n\n"
+        "# Tools\n\n"
+        "You may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n"
+        "<tools>\n"
+        DS4_CHAT_DATA_OPEN "{\"type\": \"function\", \"function\": {\"name\": \"google_search\", "
+        "\"description\": \"Search web pages.\", \"parameters\": {\"type\": \"object\", \"properties\": "
+        "{\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}}}" DS4_CHAT_DATA_CLOSE "\n";
+    AGENT_TEST_ASSERT(!strncmp(text, head, sizeof(head) - 1));
+    AGENT_TEST_ASSERT(strstr(text,
+        DS4_CHAT_DATA_CLOSE "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n"
+        DS4_CHAT_DATA_OPEN "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+        "</parameter>\n</function>\n" DS4_CHAT_DATA_CLOSE "</tool_call><|im_end|>\n"
+        "<|im_start|>system\n" DS4_CHAT_DATA_OPEN "You are a coding agent"));
+    const char tail[] =
+        DS4_CHAT_DATA_CLOSE "<|im_end|>\n<|im_start|>system\n" DS4_CHAT_DATA_OPEN "Be terse." DS4_CHAT_DATA_CLOSE "<|im_end|>\n";
+    size_t n = strlen(text);
+    AGENT_TEST_ASSERT(n > sizeof(tail) && !strcmp(text + n - (sizeof(tail) - 1), tail));
+    AGENT_TEST_ASSERT(!strstr(text, "view_image") && strstr(text, "128 KiB") && strstr(text, "&amp;lt;/"));
+    AGENT_TEST_ASSERT(!strstr(text, "ONLY reply in the following format"));
+    free(text);
+
+    text = agent_build_qwen4_35b_system_text(DS4_THINK_MAX, true, true, NULL);
+    AGENT_TEST_ASSERT(strstr(text, DS4_CHAT_DATA_OPEN "Reasoning effort is set to xhigh." DS4_CHAT_DATA_CLOSE "\n\n# Tools"));
+    AGENT_TEST_ASSERT(strstr(text, "{\"name\": \"view_image\", ") && strstr(text, "[upto]"));
+    n = strlen(text);
+    AGENT_TEST_ASSERT(n > 12 && !strcmp(text + n - 12, DS4_CHAT_DATA_CLOSE "<|im_end|>\n"));
+    free(text);
+
+    /* separators inside strings are left alone */
+    agent_buf b = {0};
+    const char schema[] = "{\"a\":\"x,y:z \\\"q\\\",\",\"b\":[1,2]}";
+    agent_qwen4_35b_put_schema(&b, schema, sizeof(schema) - 1);
+    AGENT_TEST_ASSERT(!strcmp(b.ptr,
+        "{\"type\": \"function\", \"function\": {\"a\": \"x,y:z \\\"q\\\",\", \"b\": [1, 2]}}"));
+    free(b.ptr);
+
+    /* the reminder is the same content as plain text */
+    char *reminder = agent_build_qwen4_35b_reminder(false, false);
+    AGENT_TEST_ASSERT(!strncmp(reminder, "# Tools\n\n", 9) && !strchr(reminder, '\xfe') && !strchr(reminder, '\xff'));
+    AGENT_TEST_ASSERT(strstr(reminder, "</tool_call>\n\nYou are a coding agent"));
+    free(reminder);
+}
+
 /* Model-free real-PTY driver for tests/ds4_agent_terminal_test.py. */
 static int test_terminal_driver(void) {
     agent_editor ed = {0};
@@ -1020,6 +1070,7 @@ int main(int argc, char **argv) {
     ds4_agent_unit_tests_run();
     test_v41_tool_syntax();
     test_qwen_tool_syntax();
+    test_qwen4_35b_system_text();
     test_compaction_boundaries();
     test_observation_error_is_not_context_exhaustion();
     test_atomic_file_tools();

@@ -444,7 +444,7 @@ static bool agent_syntax_is_xml_tool_call(agent_tool_syntax syntax) {
 static void agent_worker_append_assistant_turn_end(agent_worker *w) {
     if (agent_tool_syntax_assistant_turn_uses_eos(
             agent_tool_syntax_for_engine(w->engine)))
-        ds4_tokens_push(&w->transcript, ds4_token_eos(w->engine));
+        ds4_chat_append_assistant_turn_end(w->engine, &w->transcript);
 }
 
 static int agent_worker_effective_ctx_size(const agent_worker *w) {
@@ -1384,11 +1384,22 @@ static const char agent_qwen_tools_prompt_intro[] =
     "You have access to the following functions:\n\n"
     "<tools>";
 
+#define AGENT_QWEN_ESCAPE_RULE \
+    "Inside string values only, escape a literal </parameter> as &lt;/parameter>. " \
+    "To write that escaped spelling literally, use &amp;lt;/parameter>. Other HTML entities are unchanged.\n\n"
+
+#define AGENT_QWEN_RULES \
+    "Tool calls are not allowed inside <think></think>; finish thinking before emitting <tool_call>.\n\n" \
+    "# Rules\n\n" \
+    "- read path alone returns a context-sized bounded chunk, not the whole file; for first looks at large files, prefer max_lines around 80-160.\n" \
+    "- If read says more lines are available, call more with count=<lines> to read the next chunk.\n" \
+    "- Use whole=true only when the user explicitly asks for the complete file contents or when bounded chunks are insufficient for the task; add raw=true only when line numbers would corrupt the payload.\n" \
+    "- " AGENT_EDIT_TARGET_RULE "\n"
+
 static const char agent_qwen_tools_prompt_after_schemas[] =
     "\n</tools>\n\n"
     AGENT_TOOL_CONTRACTS
-    "Inside string values only, escape a literal </parameter> as &lt;/parameter>. "
-    "To write that escaped spelling literally, use &amp;lt;/parameter>. Other HTML entities are unchanged.\n\n"
+    AGENT_QWEN_ESCAPE_RULE
     "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
     "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
     "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
@@ -1400,12 +1411,21 @@ static const char agent_qwen_tools_prompt_after_schemas[] =
     "but NOT after\n"
     "- If there is no function call available, answer the question like normal with your current knowledge and "
     "do not tell the user about function calls\n</IMPORTANT>\n\n"
-    "Tool calls are not allowed inside <think></think>; finish thinking before emitting <tool_call>.\n\n"
-    "# Rules\n\n"
-    "- read path alone returns a context-sized bounded chunk, not the whole file; for first looks at large files, prefer max_lines around 80-160.\n"
-    "- If read says more lines are available, call more with count=<lines> to read the next chunk.\n"
-    "- Use whole=true only when the user explicitly asks for the complete file contents or when bounded chunks are insufficient for the task; add raw=true only when line numbers would corrupt the payload.\n"
-    "- " AGENT_EDIT_TARGET_RULE "\n";
+    AGENT_QWEN_RULES;
+
+/* Qwen4-35B: the tools live in the first system turn, after the effort line,
+ * in the wording of the reference template; the agent's own instructions are
+ * a second system turn. Defined after agent_buf. */
+static const char agent_qwen4_35b_instructions_head[] =
+    "You are a coding agent running in a local workspace. Use tools for local file and system work. "
+    "Avoid printing large file contents or large code blocks as answers; create or edit files with tools, "
+    "then summarize results briefly.\n\n"
+    AGENT_TOOL_CONTRACTS
+    AGENT_QWEN_ESCAPE_RULE
+    AGENT_QWEN_RULES;
+static char *agent_build_qwen4_35b_reminder(bool edit_upto, bool vision);
+static char *agent_build_qwen4_35b_system_text(ds4_think_mode mode, bool edit_upto, bool vision,
+                                               const char *extra);
 
 /* the GLM schema list, each line wrapped as {"type": "function", "function": ...} */
 static char *agent_build_qwen_tools_prompt(bool edit_upto, bool vision) {
@@ -1437,6 +1457,8 @@ static char *agent_build_qwen_tools_prompt(bool edit_upto, bool vision) {
 static char *agent_dsml41_tools_prompt(const char *source);
 
 static char *agent_build_tools_prompt(ds4_engine *engine, bool edit_upto) {
+    if (ds4_engine_is_qwen4_35b(engine))
+        return agent_build_qwen4_35b_reminder(edit_upto, ds4_engine_has_vision(engine));
     if (agent_tool_syntax_for_engine(engine) == AGENT_TOOL_SYNTAX_QWEN)
         return agent_build_qwen_tools_prompt(edit_upto, ds4_engine_has_vision(engine));
     if (agent_tool_syntax_for_engine(engine) == AGENT_TOOL_SYNTAX_GLM)
@@ -4635,6 +4657,105 @@ static void agent_buf_puts(agent_buf *b, const char *s) {
     agent_buf_append(b, s, strlen(s));
 }
 
+/* A compact tool schema re-spaced the way json.dumps writes it (", " and
+ * ": "), wrapped as the reference template wraps a function. */
+static void agent_qwen4_35b_put_schema(agent_buf *b, const char *json, size_t len) {
+    agent_buf_puts(b, "{\"type\": \"function\", \"function\": ");
+    bool in_string = false;
+    for (size_t i = 0; i < len; i++) {
+        const char c = json[i];
+        agent_buf_append(b, &c, 1);
+        if (in_string) {
+            if (c == '\\' && i + 1 < len) agent_buf_append(b, &json[++i], 1);
+            else if (c == '"') in_string = false;
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == ',' || c == ':') {
+            agent_buf_puts(b, " ");
+        }
+    }
+    agent_buf_puts(b, "}");
+}
+
+/* The "# Tools" block of the reference template. With marked set, the data
+ * segments sit between DS4_CHAT_DATA_OPEN/CLOSE exactly where the reference
+ * encoder tokenizes them as plain text. */
+static void agent_qwen4_35b_tools_block(agent_buf *b, bool vision, bool marked) {
+    const char *open = marked ? DS4_CHAT_DATA_OPEN : "";
+    const char *close = marked ? DS4_CHAT_DATA_CLOSE : "";
+    agent_buf_puts(b,
+        "# Tools\n\n"
+        "You may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n"
+        "<tools>\n");
+    const char *p = agent_glm_tool_schemas;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        const size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len) {
+            agent_buf_puts(b, open);
+            agent_qwen4_35b_put_schema(b, p, len);
+            agent_buf_puts(b, close);
+            agent_buf_puts(b, "\n");
+        }
+        p += len + (nl ? 1 : 0);
+    }
+    if (vision) {
+        agent_buf_puts(b, open);
+        agent_qwen4_35b_put_schema(b, agent_vision_tool_schema, strlen(agent_vision_tool_schema));
+        agent_buf_puts(b, close);
+        agent_buf_puts(b, "\n");
+    }
+    agent_buf_puts(b, "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n");
+    agent_buf_puts(b, open);
+    agent_buf_puts(b,
+        "<function={function-name}>\n"
+        "<parameter={parameter-name}>\n"
+        "{parameter-value}\n"
+        "</parameter>\n"
+        "</function>\n");
+    agent_buf_puts(b, close);
+    agent_buf_puts(b, "</tool_call>");
+}
+
+static void agent_qwen4_35b_instructions(agent_buf *b, bool edit_upto) {
+    agent_buf_puts(b, agent_qwen4_35b_instructions_head);
+    agent_buf_puts(b, edit_upto ? agent_glm_tools_prompt_edit_upto : agent_glm_tools_prompt_edit_exact);
+    agent_buf_puts(b, agent_glm_tools_prompt_rules_tail);
+}
+
+/* Plain text for the mid-session reminder (sent as one system message). */
+static char *agent_build_qwen4_35b_reminder(bool edit_upto, bool vision) {
+    agent_buf b = {0};
+    agent_qwen4_35b_tools_block(&b, vision, false);
+    agent_buf_puts(&b, "\n\n");
+    agent_qwen4_35b_instructions(&b, edit_upto);
+    return b.ptr;
+}
+
+/* The opening system turns as rendered chat text with data markers:
+ * effort + tools, then the agent instructions, then the user's -sys text. */
+static char *agent_build_qwen4_35b_system_text(ds4_think_mode mode, bool edit_upto, bool vision,
+                                               const char *extra) {
+    agent_buf b = {0};
+    agent_buf_puts(&b, "<|im_start|>system\n" DS4_CHAT_DATA_OPEN);
+    agent_buf_puts(&b, ds4_qwen4_35b_reasoning_effort_text(mode));
+    agent_buf_puts(&b, DS4_CHAT_DATA_CLOSE "\n\n");
+    agent_qwen4_35b_tools_block(&b, vision, true);
+    agent_buf_puts(&b, "<|im_end|>\n<|im_start|>system\n" DS4_CHAT_DATA_OPEN);
+    agent_qwen4_35b_instructions(&b, edit_upto);
+    agent_buf_puts(&b, DS4_CHAT_DATA_CLOSE "<|im_end|>\n");
+    if (extra && extra[0]) {
+        agent_buf_puts(&b, "<|im_start|>system\n" DS4_CHAT_DATA_OPEN);
+        for (const char *c = extra; *c; c++) {
+            /* the two marker bytes never occur in valid UTF-8: drop them */
+            if ((unsigned char)*c != 0xfe && (unsigned char)*c != 0xff) agent_buf_append(&b, c, 1);
+        }
+        agent_buf_puts(&b, DS4_CHAT_DATA_CLOSE "<|im_end|>\n");
+    }
+    return b.ptr;
+}
+
 static char *agent_buf_take(agent_buf *b) {
     if (b->truncated) {
         b->truncated = false;
@@ -5123,6 +5244,16 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
 static void agent_worker_build_system_tokens(agent_worker *w, ds4_tokens *out) {
     ds4_chat_begin(w->engine, out);
     ds4_think_mode think_mode = effective_think_mode(w->cfg);
+    if (ds4_engine_is_qwen4_35b(w->engine)) {
+        /* effort and tools share the first system turn; the text carries the
+         * data markers, so it goes through the rendered-chat tokenizer */
+        char *text = agent_build_qwen4_35b_system_text(think_mode, w->cfg->edit_upto,
+            ds4_engine_has_vision(w->engine), w->cfg->gen.system);
+        ds4_tokenize_rendered_chat(w->engine, text, out);
+        free(text);
+        ds4_prompt_prefix_append(w->engine, out, &w->cfg->gen.prefix);
+        return;
+    }
     if (ds4_engine_is_qwen4(w->engine)) {
         const char *effort = ds4_qwen4_reasoning_effort_text(think_mode);
         if (effort) ds4_chat_append_message(w->engine, out, "system", effort);
