@@ -319,6 +319,8 @@ bool ds4_engine_is_qwen4_35b(ds4_engine *e);
 /* Qwen reasoning-effort system instruction for a think mode. Qwen3.8: NULL
  * when the level adds none. Qwen4: never NULL (off is an instruction too). */
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode);
+/* The Qwen4-35B-A3B instruction for a think mode, whatever model is loaded. */
+const char *ds4_qwen4_35b_reasoning_effort_text(ds4_think_mode mode);
 const char *ds4_backend_name(ds4_backend backend);
 bool ds4_think_mode_enabled(ds4_think_mode mode);
 int ds4_think_mode_level(ds4_think_mode mode);

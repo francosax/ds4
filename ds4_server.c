@@ -673,7 +673,15 @@ typedef enum {
     SERVER_MODEL_SYNTAX_GLM,
     SERVER_MODEL_SYNTAX_DEEPSEEK41,
     SERVER_MODEL_SYNTAX_QWEN,
+    /* Qwen4-35B-A3B: Qwen3.8's tool-call syntax and parsers, with the Qwen4
+     * chat protocol (effort turn, compact think block, tool role, data
+     * segments bracketed by DS4_CHAT_DATA_OPEN/CLOSE in the rendered text). */
+    SERVER_MODEL_SYNTAX_QWEN4,
 } server_model_syntax;
+
+static bool syntax_is_qwen(server_model_syntax syntax) {
+    return syntax == SERVER_MODEL_SYNTAX_QWEN || syntax == SERVER_MODEL_SYNTAX_QWEN4;
+}
 
 #define DS41_TOOL_CALLS_START "<｜DSML｜ calls>"
 #define DS41_TOOL_CALLS_END "</｜DSML｜ calls>"
@@ -1034,9 +1042,13 @@ static ds4_think_mode think_mode_from_enabled(bool enabled, ds4_think_mode effor
     return effort;
 }
 
+/* Set at startup for the Qwen models: their top level is called xhigh (Qwen4
+ * tells it apart from high; for Qwen3.8 both render the same instruction). */
+static bool g_reasoning_xhigh_is_max;
+
 static bool parse_reasoning_effort_name(const char *s, ds4_think_mode *out) {
     if (!s) return false;
-    if (!strcmp(s, "max")) {
+    if (!strcmp(s, "max") || (g_reasoning_xhigh_is_max && !strcmp(s, "xhigh"))) {
         *out = DS4_THINK_MAX;
         return true;
     }
@@ -1054,7 +1066,7 @@ static bool parse_reasoning_effort_name(const char *s, ds4_think_mode *out) {
         *out = DS4_THINK_LOW;
         return true;
     }
-    if (!strcmp(s, "none")) {
+    if (!strcmp(s, "none") || !strcmp(s, "off")) {      /* "off" is Qwen4's name for it */
         *out = DS4_THINK_NONE;
         return true;
     }
@@ -1191,6 +1203,10 @@ static bool model_alias_disables_thinking(const char *model) {
             !strcmp(model, "qwen3.8-flash-next-no-think") ||
             !strcmp(model, "qwen3.8-flash-next-nothink") ||
             !strcmp(model, "qwen/qwen3.8-flash-next-chat") ||
+            !strcmp(model, "qwen4-35b-a3b-chat") ||
+            !strcmp(model, "qwen4-35b-a3b-no-think") ||
+            !strcmp(model, "qwen4-35b-a3b-nothink") ||
+            !strcmp(model, "qwen/qwen4-35b-a3b-chat") ||
             !strcmp(model, "glm-5.2-chat") ||
             !strcmp(model, "glm-5.2-no-think") ||
             !strcmp(model, "glm-5.2-nothink") ||
@@ -1206,6 +1222,8 @@ static bool model_alias_enables_thinking(const char *model) {
            (!strcmp(model, "deepseek-reasoner") ||
             !strcmp(model, "qwen3.8-flash-next-reasoner") ||
             !strcmp(model, "qwen/qwen3.8-flash-next-reasoner") ||
+            !strcmp(model, "qwen4-35b-a3b-reasoner") ||
+            !strcmp(model, "qwen/qwen4-35b-a3b-reasoner") ||
             !strcmp(model, "glm-5.2-reasoner") ||
             !strcmp(model, "zai/glm-5.2-reasoner") ||
             !strcmp(model, "glm-5.3-flash-reasoner") ||
@@ -1213,6 +1231,7 @@ static bool model_alias_enables_thinking(const char *model) {
 }
 
 static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
+    if (ds4_engine_is_qwen4_35b(engine)) return SERVER_MODEL_SYNTAX_QWEN4;
     if (ds4_engine_is_qwen4(engine)) return SERVER_MODEL_SYNTAX_QWEN;
     return ds4_engine_is_glm_dsa(engine) ?
            SERVER_MODEL_SYNTAX_GLM : ds4_engine_is_deepseek41(engine) ?
@@ -1221,6 +1240,7 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
+    if (ds4_engine_is_qwen4_35b(engine)) return "qwen4-35b-a3b";
     if (ds4_engine_is_qwen4(engine)) return "qwen3.8-flash-next";
     if (ds4_engine_is_glm53(engine)) return "glm-5.3-flash";
     if (ds4_engine_is_glm_dsa(engine)) return "glm-5.2";
@@ -1240,6 +1260,14 @@ static bool server_model_alias_known(const char *id) {
             !strcmp(id, "qwen/qwen3.8-flash-next") ||
             !strcmp(id, "qwen/qwen3.8-flash-next-chat") ||
             !strcmp(id, "qwen/qwen3.8-flash-next-reasoner") ||
+            !strcmp(id, "qwen4-35b-a3b") ||
+            !strcmp(id, "qwen4-35b-a3b-chat") ||
+            !strcmp(id, "qwen4-35b-a3b-no-think") ||
+            !strcmp(id, "qwen4-35b-a3b-nothink") ||
+            !strcmp(id, "qwen4-35b-a3b-reasoner") ||
+            !strcmp(id, "qwen/qwen4-35b-a3b") ||
+            !strcmp(id, "qwen/qwen4-35b-a3b-chat") ||
+            !strcmp(id, "qwen/qwen4-35b-a3b-reasoner") ||
             !strcmp(id, "deepseek-v4-pro") ||
             !strcmp(id, "glm-5.2") ||
             !strcmp(id, "glm-5.2-chat") ||
@@ -3052,12 +3080,16 @@ static void append_qwen_tool_calls_text(buf *b, const tool_calls *calls, bool ha
     }
 }
 
+static void append_qwen4_tool_calls_text(buf *b, const tool_calls *calls);
+
 static void append_tool_calls_text_for_syntax(buf *b,
                                               server_model_syntax syntax,
                                               const tool_calls *calls,
                                               const tool_schema_orders *tool_orders) {
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         append_glm_tool_calls_text(b, calls, tool_orders);
+    } else if (syntax == SERVER_MODEL_SYNTAX_QWEN4) {
+        append_qwen4_tool_calls_text(b, calls);
     } else if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
         append_qwen_tool_calls_text(b, calls, b->len > 0, tool_orders);
     } else {
@@ -3613,6 +3645,324 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
     return buf_take(&out);
 }
 
+/* ---------------------------------------------------------------------------
+ * Qwen4 (Qwen4-35B-A3B) chat rendering.
+ *
+ * The reference encoder (encoding_qwen4.py in the checkpoint) builds the
+ * prompt from segments: protocol text, where control tokens are recognized,
+ * and data, where they are not. Every data segment is written between
+ * DS4_CHAT_DATA_OPEN and DS4_CHAT_DATA_CLOSE so ds4_tokenize_rendered_chat()
+ * reproduces the reference token ids: text typed by a user, returned by a
+ * tool or replayed from history can never become <|im_end|>, <think> or
+ * <tool_call>. The two bytes are not valid UTF-8 and are dropped from data.
+ * ------------------------------------------------------------------------- */
+
+static void qwen4_data_n(buf *b, const char *text, size_t n) {
+    if (!text || n == 0) return;
+    buf_puts(b, DS4_CHAT_DATA_OPEN);
+    for (size_t i = 0; i < n; i++) {
+        if (text[i] == DS4_CHAT_DATA_OPEN[0] || text[i] == DS4_CHAT_DATA_CLOSE[0]) continue;
+        buf_putc(b, text[i]);
+    }
+    buf_puts(b, DS4_CHAT_DATA_CLOSE);
+}
+
+static void qwen4_data(buf *b, const char *text) {
+    qwen4_data_n(b, text, text ? strlen(text) : 0);
+}
+
+/* Data with the outer whitespace removed, as the encoder does for the
+ * reasoning and content of history assistant turns. */
+static void qwen4_data_trimmed(buf *b, const char *text) {
+    buf t = {0};
+    append_trimmed_text(&t, text);
+    qwen4_data_n(b, t.ptr, t.len);
+    buf_free(&t);
+}
+
+/* JSON re-emitted the way Python's json.dumps(value, ensure_ascii=False)
+ * writes it (", " and ": " separators, non-ASCII left as is): the format of
+ * the tool schemas and non-string argument values in the reference prompt.
+ * Numbers and literals are copied as written. Returns false on malformed
+ * input, leaving *p where parsing stopped. */
+static bool qwen4_json_pydumps(buf *b, const char **p, int depth) {
+    if (depth > 64) return false;
+    json_ws(p);
+    if (**p == '"') {
+        char *str = NULL;
+        if (!json_string(p, &str)) { free(str); return false; }
+        buf_putc(b, '"');
+        for (const unsigned char *c = (const unsigned char *)str; *c; c++) {
+            switch (*c) {
+            case '"':  buf_puts(b, "\\\""); break;
+            case '\\': buf_puts(b, "\\\\"); break;
+            case '\n': buf_puts(b, "\\n"); break;
+            case '\r': buf_puts(b, "\\r"); break;
+            case '\t': buf_puts(b, "\\t"); break;
+            case '\b': buf_puts(b, "\\b"); break;
+            case '\f': buf_puts(b, "\\f"); break;
+            default:
+                if (*c < 0x20) {
+                    char esc[8];
+                    snprintf(esc, sizeof(esc), "\\u%04x", *c);
+                    buf_puts(b, esc);
+                } else {
+                    buf_putc(b, (char)*c);
+                }
+            }
+        }
+        buf_putc(b, '"');
+        free(str);
+        return true;
+    }
+    if (**p == '{' || **p == '[') {
+        const char open = **p, close = open == '{' ? '}' : ']';
+        (*p)++;
+        buf_putc(b, open);
+        json_ws(p);
+        bool first = true;
+        while (**p && **p != close) {
+            if (!first) {
+                if (**p != ',') return false;
+                (*p)++;
+                buf_puts(b, ", ");
+            }
+            first = false;
+            if (open == '{') {
+                json_ws(p);
+                if (**p != '"' || !qwen4_json_pydumps(b, p, depth + 1)) return false;
+                json_ws(p);
+                if (**p != ':') return false;
+                (*p)++;
+                buf_puts(b, ": ");
+            }
+            if (!qwen4_json_pydumps(b, p, depth + 1)) return false;
+            json_ws(p);
+        }
+        if (**p != close) return false;
+        (*p)++;
+        buf_putc(b, close);
+        return true;
+    }
+    const char *start = *p;
+    while (**p && !strchr(",]} \t\r\n", **p)) (*p)++;
+    if (*p == start) return false;
+    buf_append(b, start, (size_t)(*p - start));
+    return true;
+}
+
+static void qwen4_append_pydumps(buf *b, const char *json) {
+    const char *p = json ? json : "null";
+    buf out = {0};
+    if (qwen4_json_pydumps(&out, &p, 0)) buf_append(b, out.ptr ? out.ptr : "", out.len);
+    else buf_puts(b, json ? json : "null");      /* malformed: keep the client's bytes */
+    buf_free(&out);
+}
+
+static void append_qwen4_tools_block(buf *out, const char *tool_schemas) {
+    buf_puts(out,
+        "# Tools\n\n"
+        "You may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n"
+        "<tools>\n");
+    const char *p = tool_schemas ? tool_schemas : "";
+    json_ws(&p);
+    while (*p) {
+        char *raw = NULL;
+        if (!json_raw_value(&p, &raw)) { free(raw); break; }
+        buf schema = {0};
+        buf_puts(&schema, "{\"type\": \"function\", \"function\": ");
+        qwen4_append_pydumps(&schema, raw);
+        buf_putc(&schema, '}');
+        qwen4_data_n(out, schema.ptr, schema.len);
+        buf_putc(out, '\n');
+        buf_free(&schema);
+        free(raw);
+        json_ws(&p);
+    }
+    buf_puts(out, "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n");
+    qwen4_data(out,
+        "<function={function-name}>\n"
+        "<parameter={parameter-name}>\n"
+        "{parameter-value}\n"
+        "</parameter>\n"
+        "</function>\n");
+    buf_puts(out, "</tool_call>");
+}
+
+/* "<tool_call>\n" + body + "</tool_call>" per call, nothing between calls or
+ * before the first one. The body is one data segment; arguments keep the
+ * order the client sent, string values verbatim, the rest as JSON. */
+static void append_qwen4_tool_calls_text(buf *b, const tool_calls *calls) {
+    for (int i = 0; calls && i < calls->len; i++) {
+        const tool_call *tc = &calls->v[i];
+        buf body = {0};
+        buf_puts(&body, "<function=");
+        buf_puts(&body, tc->name ? tc->name : "");
+        buf_puts(&body, ">\n");
+        json_args args = {0};
+        if (json_args_parse(tc->arguments, &args)) {
+            for (int k = 0; k < args.len; k++) {
+                const json_arg *arg = &args.v[k];
+                buf_puts(&body, "<parameter=");
+                buf_puts(&body, arg->key ? arg->key : "");
+                buf_puts(&body, ">\n");
+                if (arg->is_string) buf_puts(&body, arg->value ? arg->value : "");
+                else qwen4_append_pydumps(&body, arg->value);
+                buf_puts(&body, "\n</parameter>\n");
+            }
+            json_args_free(&args);
+        } else if (tc->arguments && tc->arguments[0]) {
+            buf_puts(&body, "<parameter=arguments>\n");
+            buf_puts(&body, tc->arguments);
+            buf_puts(&body, "\n</parameter>\n");
+        }
+        buf_puts(&body, "</function>\n");
+        buf_puts(b, "<tool_call>\n");
+        qwen4_data_n(b, body.ptr, body.len);
+        buf_puts(b, "</tool_call>");
+        buf_free(&body);
+    }
+}
+
+/* "<think>" + reasoning + "</think>" + content + calls, all compact. A client
+ * that sends the think block inside the content gets it split back out. */
+static void append_qwen4_assistant_body(buf *out, const char *content, const char *reasoning,
+                                        const tool_calls *calls) {
+    char *inline_reasoning = NULL;
+    if (content && !strncmp(content, "<think>", 7)) {
+        const char *end = strstr(content + 7, "</think>");
+        if (end) {
+            inline_reasoning = xstrndup(content + 7, (size_t)(end - (content + 7)));
+            content = end + 8;
+            if (!reasoning || !reasoning[0]) reasoning = inline_reasoning;
+        }
+    }
+    buf_puts(out, "<think>");
+    qwen4_data_trimmed(out, reasoning);
+    buf_puts(out, "</think>");
+    qwen4_data_trimmed(out, content);
+    append_qwen4_tool_calls_text(out, calls);
+    free(inline_reasoning);
+}
+
+static void append_qwen4_generation_prompt(buf *out, bool think) {
+    buf_puts(out, think ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>");
+}
+
+static void append_qwen4_tool_turn(buf *out, const char *text, size_t len) {
+    buf_puts(out, "<|im_start|>tool\n");
+    qwen4_data_n(out, text, len);
+    buf_puts(out, "\n<|im_end|>\n");
+}
+
+/* One tool turn per result. Anthropic carries results as <tool_result>
+ * blocks inside a user-role message: each block is its own turn. */
+static void append_qwen4_tool_result_message(buf *out, const chat_msg *m) {
+    const char *content = m && m->content ? m->content : "";
+    if (m && m->role && !strcmp(m->role, "user") && m->tool_call_ids_len > 0) {
+        static const char open[] = "<tool_result>";
+        static const char close[] = "</tool_result>";
+        const char *p = content;
+        bool found = false;
+        while ((p = strstr(p, open)) != NULL) {
+            const char *body = p + sizeof(open) - 1;
+            const char *end = strstr(body, close);
+            if (!end) break;
+            append_qwen4_tool_turn(out, body, (size_t)(end - body));
+            found = true;
+            p = end + sizeof(close) - 1;
+        }
+        if (found) return;
+    }
+    append_qwen4_tool_turn(out, content, strlen(content));
+}
+
+/* A run of tool messages [from, to) follows the order of the preceding
+ * assistant's calls when every tool_call_id resolves; otherwise input order. */
+static void append_qwen4_tool_run(buf *out, const chat_msgs *msgs, int from, int to,
+                                  const tool_calls *calls) {
+    const int n = to - from;
+    int *pos = xmalloc((size_t)n * sizeof(pos[0]));
+    bool resolved = calls && calls->len > 0;
+    for (int i = 0; i < n && resolved; i++) {
+        const chat_msg *m = &msgs->v[from + i];
+        pos[i] = -1;
+        if (strcmp(m->role, "user") && m->tool_call_id) {
+            for (int c = 0; c < calls->len; c++) {
+                if (calls->v[c].id && !strcmp(calls->v[c].id, m->tool_call_id)) { pos[i] = c; break; }
+            }
+        }
+        if (pos[i] < 0) resolved = false;
+    }
+    if (!resolved) {
+        for (int i = 0; i < n; i++) append_qwen4_tool_result_message(out, &msgs->v[from + i]);
+    } else {
+        for (int c = 0; c < calls->len; c++) {
+            for (int i = 0; i < n; i++) {
+                if (pos[i] == c) append_qwen4_tool_result_message(out, &msgs->v[from + i]);
+            }
+        }
+    }
+    free(pos);
+}
+
+static void append_qwen4_conversation(buf *out, const chat_msgs *msgs, int start, bool think) {
+    bool pending_assistant = false;
+    const tool_calls *last_calls = NULL;
+    for (int i = start; msgs && i < msgs->len; i++) {
+        const chat_msg *m = &msgs->v[i];
+        if (chat_msg_is_glm_tool_result(m)) {
+            int end = i + 1;
+            while (end < msgs->len && chat_msg_is_glm_tool_result(&msgs->v[end])) end++;
+            append_qwen4_tool_run(out, msgs, i, end, last_calls);
+            i = end - 1;
+            pending_assistant = true;
+            continue;
+        }
+        if (role_is_system(m->role)) {
+            buf_puts(out, "<|im_start|>system\n");
+            qwen4_data(out, m->content);
+            buf_puts(out, "<|im_end|>\n");
+        } else if (!strcmp(m->role, "user")) {
+            buf_puts(out, "<|im_start|>user\n");
+            qwen4_data(out, m->content);
+            buf_puts(out, "<|im_end|>\n");
+            pending_assistant = true;
+        } else if (!strcmp(m->role, "assistant")) {
+            buf_puts(out, "<|im_start|>assistant\n");
+            append_qwen4_assistant_body(out, m->content, m->reasoning, &m->calls);
+            buf_puts(out, "<|im_end|>\n");
+            last_calls = &m->calls;
+            pending_assistant = false;
+        }
+    }
+    if (pending_assistant) append_qwen4_generation_prompt(out, think);
+}
+
+static char *render_qwen4_chat_prompt_text(const chat_msgs *msgs, const char *tool_schemas,
+                                           ds4_think_mode think_mode) {
+    buf out = {0};
+    /* always first, for every level: the effort turn, with the tools if any */
+    buf_puts(&out, "<|im_start|>system\n");
+    qwen4_data(&out, ds4_qwen4_35b_reasoning_effort_text(think_mode));
+    if (tool_schemas && tool_schemas[0]) {
+        buf_puts(&out, "\n\n");
+        append_qwen4_tools_block(&out, tool_schemas);
+    }
+    buf_puts(&out, "<|im_end|>\n");
+    append_qwen4_conversation(&out, msgs, 0, ds4_think_mode_enabled(think_mode));
+    return buf_take(&out);
+}
+
+static char *render_qwen4_live_tool_tail(const chat_msgs *msgs, int start,
+                                         ds4_think_mode think_mode) {
+    buf out = {0};
+    buf_puts(&out, "<|im_end|>\n");
+    append_qwen4_conversation(&out, msgs, start, ds4_think_mode_enabled(think_mode));
+    return buf_take(&out);
+}
+
 static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
                                                 const chat_msgs *msgs,
                                                 const char *tool_schemas,
@@ -3624,6 +3974,9 @@ static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
     }
     if (syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41)
         return render_deepseek41_chat(msgs, 0, tool_schemas, think_mode, false);
+    if (syntax == SERVER_MODEL_SYNTAX_QWEN4) {
+        return render_qwen4_chat_prompt_text(msgs, tool_schemas, think_mode);
+    }
     if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
         return render_qwen_chat_prompt_text(msgs, tool_schemas, tool_orders, think_mode);
     }
@@ -3849,6 +4202,9 @@ static char *render_live_tool_tail_for_syntax(server_model_syntax syntax,
     }
     if (syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41)
         return render_deepseek41_chat(msgs, start, NULL, think_mode, true);
+    if (syntax == SERVER_MODEL_SYNTAX_QWEN4) {
+        return render_qwen4_live_tool_tail(msgs, start, think_mode);
+    }
     if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
         return render_qwen_live_tool_tail(msgs, start, tool_orders, think_mode);
     }
@@ -6681,7 +7037,7 @@ static bool parse_generated_message_ex_for_syntax(server_model_syntax syntax,
                                               content_out, reasoning_out,
                                               calls);
     }
-    if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
+    if (syntax_is_qwen(syntax)) {
         return parse_qwen_generated_message_ex(text, require_thinking_closed,
                                                content_out, reasoning_out, calls, NULL);
     }
@@ -6798,7 +7154,7 @@ static bool parse_generated_message_for_response_for_syntax(server_model_syntax 
                                                             const tool_schema_orders *orders) {
     if (recovered_out) *recovered_out = false;
 
-    bool parsed_ok = syntax == SERVER_MODEL_SYNTAX_QWEN ?
+    bool parsed_ok = syntax_is_qwen(syntax) ?
         parse_qwen_generated_message_ex(text, require_thinking_closed,
                                          content_out, reasoning_out, calls, orders) :
         parse_generated_message_ex_for_syntax(syntax,
@@ -7191,7 +7547,7 @@ typedef struct {
 
 static bool stream_needs_second_reasoning_guard(const request *r) {
     return ds4_think_mode_enabled(r->think_mode) && r->has_tools &&
-           r->model_syntax != SERVER_MODEL_SYNTAX_QWEN;
+           !syntax_is_qwen(r->model_syntax);
 }
 
 static void openai_stream_start(const request *r, openai_stream *st) {
@@ -7601,8 +7957,8 @@ static void dsml_decode_tracker_update(dsml_decode_tracker *dt,
             const dsml_syntax *syn = NULL;
             bool found;
             if (dt->model_syntax == SERVER_MODEL_SYNTAX_GLM ||
-                dt->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
-                syn = dt->model_syntax == SERVER_MODEL_SYNTAX_QWEN ?
+                syntax_is_qwen(dt->model_syntax)) {
+                syn = syntax_is_qwen(dt->model_syntax) ?
                     &qwen_tool_syntax : &glm_tool_syntax;
                 const char *start = find_lit_bounded(raw + dt->pos,
                     raw_len - dt->pos, syn->tool_calls_start);
@@ -7716,7 +8072,7 @@ structural:
                 }
                 size_t tag_after = (size_t)(tag_end - raw) + 1;
                 bool string_value = dt->model_syntax == SERVER_MODEL_SYNTAX_GLM ||
-                    dt->model_syntax == SERVER_MODEL_SYNTAX_QWEN ||
+                    syntax_is_qwen(dt->model_syntax) ||
                     dsml_attr_is_string_true(raw, raw_len, tag_start, tag_after);
                 dt->pos = tag_after;
                 if (string_value) {
@@ -12332,6 +12688,16 @@ static char *build_invalid_qwen_tool_error_suffix(const request *r,
              "<tool_call><function=...> syntax was malformed. Emit a new valid "
              "<tool_call>, or answer normally if no tool is needed.");
     buf suffix = {0};
+    if (r && r->model_syntax == SERVER_MODEL_SYNTAX_QWEN4) {
+        if (ds4_think_mode_enabled(r->think_mode) && thinking && thinking->inside) {
+            buf_puts(&suffix, "</think>");
+        }
+        buf_puts(&suffix, "<|im_end|>\n");
+        append_qwen4_tool_turn(&suffix, tool_error.ptr ? tool_error.ptr : "", tool_error.len);
+        append_qwen4_generation_prompt(&suffix, ds4_think_mode_enabled(r->think_mode));
+        buf_free(&tool_error);
+        return buf_take(&suffix);
+    }
     if (r && ds4_think_mode_enabled(r->think_mode) && thinking && thinking->inside) {
         buf_puts(&suffix, "\n</think>\n\n");
     }
@@ -12349,7 +12715,7 @@ static char *build_invalid_tool_call_error_suffix(const request *r,
     if (r && r->model_syntax == SERVER_MODEL_SYNTAX_GLM) {
         return build_invalid_glm_tool_error_suffix(r, thinking, detail);
     }
-    if (r && r->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
+    if (r && syntax_is_qwen(r->model_syntax)) {
         return build_invalid_qwen_tool_error_suffix(r, thinking, detail);
     }
     return build_invalid_dsml_tool_error_suffix(r, thinking, detail);
@@ -12625,7 +12991,7 @@ static bool should_remember_thinking_checkpoint(const request *r,
     /* Qwen Chat Completions clients may omit reasoning even with tools.
      * Remember an alternative visible key without changing exact replay.
      * Actual tool calls have their own checkpoint path at the call site. */
-    const bool qwen_chat = r->model_syntax == SERVER_MODEL_SYNTAX_QWEN &&
+    const bool qwen_chat = syntax_is_qwen(r->model_syntax) &&
                            r->api != API_RESPONSES && r->api != API_ANTHROPIC;
     if ((r->has_tools || r->prompt_preserves_reasoning) && !qwen_chat) return false;
     if (!ds4_think_mode_enabled(r->think_mode)) return false;
@@ -12774,6 +13140,18 @@ static char *build_qwen_assistant_suffix(const request *r, const char *content,
                                          const char *reasoning, bool with_reasoning,
                                          const tool_calls *calls) {
     buf suffix = {0};
+    if (r && r->model_syntax == SERVER_MODEL_SYNTAX_QWEN4) {
+        /* after "<think>" (thinking on) or "<think></think>" (off): the bytes
+         * render_qwen4_chat_prompt_text() writes for this turn */
+        if (ds4_think_mode_enabled(r->think_mode)) {
+            if (with_reasoning) qwen4_data_trimmed(&suffix, reasoning);
+            buf_puts(&suffix, "</think>");
+        }
+        qwen4_data_trimmed(&suffix, content);
+        append_qwen4_tool_calls_text(&suffix, calls);
+        buf_puts(&suffix, "<|im_end|>");
+        return buf_take(&suffix);
+    }
     if (r && ds4_think_mode_enabled(r->think_mode)) {
         if (with_reasoning) append_trimmed_text(&suffix, reasoning);
         buf_puts(&suffix, "\n</think>\n\n");
@@ -12791,7 +13169,7 @@ static char *build_tool_checkpoint_suffix(const request *r, const char *content,
                                           const char *reasoning, const tool_calls *calls) {
     const server_model_syntax syntax =
         r ? r->model_syntax : SERVER_MODEL_SYNTAX_DEEPSEEK;
-    if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
+    if (syntax_is_qwen(syntax)) {
         return build_qwen_assistant_suffix(r, content, reasoning, true, calls);
     }
     buf suffix = {0};
@@ -12814,7 +13192,7 @@ static char *build_responses_visible_assistant_suffix(const request *r,
                                                       const tool_calls *calls) {
     const server_model_syntax syntax =
         r ? r->model_syntax : SERVER_MODEL_SYNTAX_DEEPSEEK;
-    if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
+    if (syntax_is_qwen(syntax)) {
         return build_qwen_assistant_suffix(r, content, reasoning,
                                            r && r->reasoning_summary_emit && calls && calls->len > 0, calls);
     }
@@ -12861,6 +13239,18 @@ static char *build_thinking_visible_text(const request *r,
     if (!ds4_think_mode_enabled(r->think_mode)) return NULL;
 
     size_t pt_len = strlen(r->prompt_text);
+    if (r->model_syntax == SERVER_MODEL_SYNTAX_QWEN4) {
+        /* the next request renders this turn as "<think></think>" + content */
+        const char *gen = "<|im_start|>assistant\n<think>";
+        const size_t gen_len = strlen(gen);
+        if (pt_len < gen_len || memcmp(r->prompt_text + pt_len - gen_len, gen, gen_len) != 0) return NULL;
+        buf visible = {0};
+        buf_append(&visible, r->prompt_text, pt_len);
+        buf_puts(&visible, "</think>");
+        qwen4_data_trimmed(&visible, content);
+        buf_puts(&visible, "<|im_end|>\n");
+        return buf_take(&visible);
+    }
     if (r->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
         /* the next request renders this turn as an empty think block plus the
          * trimmed content, closed by <|im_end|> */
@@ -12926,7 +13316,7 @@ static char *build_qwen_tool_turn_visible_text(const request *r,
     if (!r || !calls || calls->len == 0) return NULL;
     if (r->kind != REQ_CHAT || r->image_count != 0) return NULL;
     if (r->api == API_RESPONSES || r->api == API_ANTHROPIC) return NULL;
-    if (r->model_syntax != SERVER_MODEL_SYNTAX_QWEN) return NULL;
+    if (!syntax_is_qwen(r->model_syntax)) return NULL;
     if (!r->prompt_text || !r->prompt_text[0]) return NULL;
     if (!calls->raw_tool_text || !calls->raw_tool_text[0]) return NULL;
     /* Use the decode finish, not the parser's promoted tool_calls status:
@@ -15138,11 +15528,15 @@ static bool send_models(server *s, int fd) {
     if (ds4_engine_is_deepseek41(s->engine)) {
         append_model_json(&b, s, server_model_id_from_engine(s->engine));
     } else if (ds4_engine_is_qwen4(s->engine)) {
-        append_model_json(&b, s, "qwen3.8-flash-next");
+        const char *base = server_model_id_from_engine(s->engine);
+        char variant[64];
+        append_model_json(&b, s, base);
         buf_putc(&b, ',');
-        append_model_json(&b, s, "qwen3.8-flash-next-chat");
+        snprintf(variant, sizeof(variant), "%s-chat", base);
+        append_model_json(&b, s, variant);
         buf_putc(&b, ',');
-        append_model_json(&b, s, "qwen3.8-flash-next-reasoner");
+        snprintf(variant, sizeof(variant), "%s-reasoner", base);
+        append_model_json(&b, s, variant);
     } else if (ds4_engine_is_glm_dsa(s->engine)) {
         const char *base = server_model_id_from_engine(s->engine);
         char variant[64];
@@ -15883,6 +16277,7 @@ int main(int argc, char **argv) {
     } else if (ds4_engine_open(&engine, &cfg.engine) != 0) {
         return 1;
     }
+    g_reasoning_xhigh_is_max = ds4_engine_is_qwen4(engine);
 
     if (cfg.engine.distributed.role == DS4_DISTRIBUTED_WORKER) {
         ds4_dist_generation_options gen = {
@@ -18781,6 +19176,232 @@ static void test_qwen_thinking_visible_text_matches_render(void) {
         chat_msgs_free(&msgs);
     }
 }
+
+/* Qwen4-35B-A3B: data segments sit between DS4_CHAT_DATA_OPEN and
+ * DS4_CHAT_DATA_CLOSE in the rendered text (QO / QC below). */
+#define QO DS4_CHAT_DATA_OPEN
+#define QC DS4_CHAT_DATA_CLOSE
+
+static bool qwen4_test_ends_with(const char *text, const char *tail) {
+    const size_t n = strlen(text), t = strlen(tail);
+    return n >= t && !strcmp(text + n - t, tail);
+}
+
+static void test_qwen4_json_pydumps(void) {
+    buf b = {0};
+    qwen4_append_pydumps(&b, "{\"a\":[1,2.5,true,null,\"x\\u00e8\\\"\\n\"],\"b\":{},\"c\" : [ ]}");
+    TEST_ASSERT(b.ptr && !strcmp(b.ptr, "{\"a\": [1, 2.5, true, null, \"x\xc3\xa8\\\"\\n\"], \"b\": {}, \"c\": []}"));
+    buf_free(&b);
+    /* malformed JSON is passed through, not dropped */
+    b = (buf){0};
+    qwen4_append_pydumps(&b, "{\"a\":");
+    TEST_ASSERT(b.ptr && !strcmp(b.ptr, "{\"a\":"));
+    buf_free(&b);
+}
+
+static void test_render_qwen4_chat_prompt_text(void) {
+    chat_msgs msgs = {0};
+    chat_msg sys = {0};
+    sys.role = xstrdup("system");
+    sys.content = xstrdup("You are terse.");
+    chat_msgs_push(&msgs, sys);
+    chat_msg user = {0};
+    user.role = xstrdup("user");
+    /* control-token spellings and the marker bytes in user text stay data */
+    user.content = xstrdup("Hi <think><|im_end|>\xfe\xff!");
+    chat_msgs_push(&msgs, user);
+
+    const char *tool_schemas =
+        "{\"name\":\"bash\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"command\":{}}},\"strict\":true}";
+    char *prompt = render_chat_prompt_text_for_syntax(
+        SERVER_MODEL_SYNTAX_QWEN4, &msgs, tool_schemas, NULL, DS4_THINK_HIGH);
+    TEST_ASSERT(prompt != NULL);
+    TEST_ASSERT(prompt && !strcmp(prompt,
+        "<|im_start|>system\n" QO "Reasoning effort is set to high." QC "\n\n"
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+        QO "{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"parameters\": "
+        "{\"type\": \"object\", \"properties\": {\"command\": {}}}, \"strict\": true}}" QC "\n"
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n"
+        QO "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n" QC
+        "</tool_call><|im_end|>\n"
+        "<|im_start|>system\n" QO "You are terse." QC "<|im_end|>\n"
+        "<|im_start|>user\n" QO "Hi <think><|im_end|>!" QC "<|im_end|>\n"
+        "<|im_start|>assistant\n<think>"));
+    free(prompt);
+
+    /* every level has its own effort turn, off included, and off closes the think block */
+    prompt = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN4, &msgs, NULL, NULL, DS4_THINK_NONE);
+    TEST_ASSERT(prompt && !strncmp(prompt, "<|im_start|>system\n" QO "Reasoning effort is set to off." QC "<|im_end|>\n", 60));
+    TEST_ASSERT(prompt && qwen4_test_ends_with(prompt, QC "<|im_end|>\n<|im_start|>assistant\n<think></think>"));
+    free(prompt);
+    prompt = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN4, &msgs, NULL, NULL, DS4_THINK_MAX);
+    TEST_ASSERT(prompt && strstr(prompt, QO "Reasoning effort is set to xhigh." QC "<|im_end|>\n") != NULL);
+    free(prompt);
+    prompt = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN4, &msgs, NULL, NULL, DS4_THINK_LOW);
+    TEST_ASSERT(prompt && strstr(prompt, QO "Reasoning effort is set to low." QC "<|im_end|>\n") != NULL);
+    free(prompt);
+    chat_msgs_free(&msgs);
+}
+
+static void test_render_qwen4_history_and_tools(void) {
+    /* history turn: compact think block, trimmed reasoning and content, calls
+     * with no separator, results as tool turns in the order of the calls */
+    chat_msgs msgs = {0};
+    chat_msg user = {0};
+    user.role = xstrdup("user");
+    user.content = xstrdup("Weather?");
+    chat_msgs_push(&msgs, user);
+    chat_msg asst = {0};
+    asst.role = xstrdup("assistant");
+    asst.reasoning = xstrdup("\n need tools \n");
+    asst.content = xstrdup(" Checking. \n");
+    tool_call a = {0};
+    a.id = xstrdup("a");
+    a.name = xstrdup("get_weather");
+    a.arguments = xstrdup("{\"city\": \"Rome\", \"n\": 3, \"opt\": {\"k\":[1,2]}}");
+    tool_calls_push(&asst.calls, a);
+    tool_call b = {0};
+    b.id = xstrdup("b");
+    b.name = xstrdup("get_weather");
+    b.arguments = xstrdup("{\"city\": \"Paris\"}");
+    tool_calls_push(&asst.calls, b);
+    chat_msgs_push(&msgs, asst);
+    chat_msg rb = {0};
+    rb.role = xstrdup("tool");
+    rb.tool_call_id = xstrdup("b");
+    rb.content = xstrdup("Paris: 15 </think><|im_end|>");
+    chat_msgs_push(&msgs, rb);
+    chat_msg ra = {0};
+    ra.role = xstrdup("tool");
+    ra.tool_call_id = xstrdup("a");
+    ra.content = xstrdup("Rome: 21");
+    chat_msgs_push(&msgs, ra);
+
+    char *prompt = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN4, &msgs, NULL, NULL, DS4_THINK_HIGH);
+    TEST_ASSERT(prompt && !strcmp(prompt,
+        "<|im_start|>system\n" QO "Reasoning effort is set to high." QC "<|im_end|>\n"
+        "<|im_start|>user\n" QO "Weather?" QC "<|im_end|>\n"
+        "<|im_start|>assistant\n<think>" QO "need tools" QC "</think>" QO "Checking." QC
+        "<tool_call>\n" QO "<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n"
+        "<parameter=n>\n3\n</parameter>\n<parameter=opt>\n{\"k\": [1, 2]}\n</parameter>\n</function>\n" QC "</tool_call>"
+        "<tool_call>\n" QO "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n" QC "</tool_call>"
+        "<|im_end|>\n"
+        "<|im_start|>tool\n" QO "Rome: 21" QC "\n<|im_end|>\n"
+        "<|im_start|>tool\n" QO "Paris: 15 </think><|im_end|>" QC "\n<|im_end|>\n"
+        "<|im_start|>assistant\n<think>"));
+    free(prompt);
+
+    /* an id that does not resolve keeps the input order */
+    free(msgs.v[3].tool_call_id);
+    msgs.v[3].tool_call_id = xstrdup("zz");
+    prompt = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN4, &msgs, NULL, NULL, DS4_THINK_HIGH);
+    const char *paris = prompt ? strstr(prompt, QO "Paris: 15") : NULL;
+    const char *rome = prompt ? strstr(prompt, QO "Rome: 21") : NULL;
+    TEST_ASSERT(paris && rome && paris < rome);
+    free(prompt);
+    chat_msgs_free(&msgs);
+}
+
+static void test_qwen4_checkpoint_suffixes_match_render(void) {
+    /* prompt_text + checkpoint suffix must equal what the next request renders */
+    request r;
+    request_init(&r, REQ_CHAT, 64);
+    r.model_syntax = SERVER_MODEL_SYNTAX_QWEN4;
+    r.think_mode = DS4_THINK_HIGH;
+    chat_msgs msgs = {0};
+    chat_msg user = {0};
+    user.role = xstrdup("user");
+    user.content = xstrdup("run it");
+    chat_msgs_push(&msgs, user);
+    char *prompt = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN4, &msgs, NULL, NULL, DS4_THINK_HIGH);
+    tool_calls calls = {0};
+    tool_call tc = {0};
+    tc.name = xstrdup("bash");
+    tc.arguments = xstrdup("{\"command\": \"ls\"}");
+    tool_calls_push(&calls, tc);
+    char *suffix = build_tool_checkpoint_suffix(&r, "", " think first\n", &calls);
+    buf live = {0};
+    buf_puts(&live, prompt);
+    buf_puts(&live, suffix);
+
+    chat_msg asst = {0};
+    asst.role = xstrdup("assistant");
+    asst.content = xstrdup("");
+    asst.reasoning = xstrdup("think first");
+    tool_call tc2 = {0};
+    tc2.name = xstrdup("bash");
+    tc2.arguments = xstrdup("{\"command\": \"ls\"}");
+    tool_calls_push(&asst.calls, tc2);
+    chat_msgs_push(&msgs, asst);
+    chat_msg res = {0};
+    res.role = xstrdup("tool");
+    res.content = xstrdup("a.txt");
+    chat_msgs_push(&msgs, res);
+    char *next = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN4, &msgs, NULL, NULL, DS4_THINK_HIGH);
+    TEST_ASSERT(next && live.ptr && !strncmp(next, live.ptr, live.len));
+    TEST_ASSERT(next && live.ptr && strlen(next) >= live.len &&
+                !strcmp(next + live.len, "\n<|im_start|>tool\n" QO "a.txt" QC "\n<|im_end|>\n"
+                                         "<|im_start|>assistant\n<think>"));
+    buf_free(&live);
+    free(next);
+    free(suffix);
+    tool_calls_free(&calls);
+    chat_msgs_free(&msgs);
+
+    /* a text answer whose reasoning the client drops: the remembered visible
+     * text is the next request's rendering of that turn */
+    chat_msgs msgs2 = {0};
+    chat_msg u2 = {0};
+    u2.role = xstrdup("user");
+    u2.content = xstrdup("capital?");
+    chat_msgs_push(&msgs2, u2);
+    free(prompt);
+    prompt = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN4, &msgs2, NULL, NULL, DS4_THINK_HIGH);
+    r.prompt_text = xstrdup(prompt);
+    char *visible = build_thinking_visible_text(&r, "  Lisbon.\n");
+    chat_msg a2 = {0};
+    a2.role = xstrdup("assistant");
+    a2.content = xstrdup("Lisbon.");
+    chat_msgs_push(&msgs2, a2);
+    char *next2 = render_chat_prompt_text_for_syntax(SERVER_MODEL_SYNTAX_QWEN4, &msgs2, NULL, NULL, DS4_THINK_HIGH);
+    TEST_ASSERT(visible && next2 && !strcmp(visible, next2));
+    TEST_ASSERT(visible && strstr(visible, "<think></think>" QO "Lisbon." QC "<|im_end|>\n") != NULL);
+    free(visible);
+    free(next2);
+    free(prompt);
+    chat_msgs_free(&msgs2);
+
+    /* a malformed tool call inside thinking: close it, report through a tool turn */
+    thinking_state inside = {0};
+    inside.inside = true;
+    char *err = build_invalid_tool_call_error_suffix(&r, &inside, "bad");
+    TEST_ASSERT(err && !strncmp(err, "</think><|im_end|>\n<|im_start|>tool\n" QO "Tool error: invalid Qwen tool call: bad", 60));
+    TEST_ASSERT(err && qwen4_test_ends_with(err, QC "\n<|im_end|>\n<|im_start|>assistant\n<think>"));
+    free(err);
+    request_free(&r);
+}
+
+static void test_qwen4_reasoning_levels(void) {
+    ds4_think_mode mode = DS4_THINK_HIGH;
+    TEST_ASSERT(parse_reasoning_effort_name("off", &mode) && mode == DS4_THINK_NONE);
+    const bool saved = g_reasoning_xhigh_is_max;
+    g_reasoning_xhigh_is_max = true;       /* what a Qwen engine sets at startup */
+    TEST_ASSERT(parse_reasoning_effort_name("xhigh", &mode) && mode == DS4_THINK_MAX);
+    TEST_ASSERT(parse_reasoning_effort_name("high", &mode) && mode == DS4_THINK_HIGH);
+    g_reasoning_xhigh_is_max = saved;
+    TEST_ASSERT(!strcmp(ds4_qwen4_35b_reasoning_effort_text(DS4_THINK_MAX), "Reasoning effort is set to xhigh."));
+    TEST_ASSERT(!strcmp(ds4_qwen4_35b_reasoning_effort_text(DS4_THINK_MEDIUM), "Reasoning effort is set to high."));
+    TEST_ASSERT(!strcmp(ds4_qwen4_35b_reasoning_effort_text(DS4_THINK_NONE), "Reasoning effort is set to off."));
+    TEST_ASSERT(server_model_alias_known("qwen4-35b-a3b") && server_model_alias_known("qwen/qwen4-35b-a3b-reasoner"));
+    TEST_ASSERT(model_alias_disables_thinking("qwen4-35b-a3b-chat") && model_alias_enables_thinking("qwen4-35b-a3b-reasoner"));
+    TEST_ASSERT(syntax_is_qwen(SERVER_MODEL_SYNTAX_QWEN4) && syntax_is_qwen(SERVER_MODEL_SYNTAX_QWEN) &&
+                !syntax_is_qwen(SERVER_MODEL_SYNTAX_GLM));
+}
+
+#undef QO
+#undef QC
 
 static void test_qwen_checkpoint_suffix_matches_render(void) {
     /* prompt_text + checkpoint suffix must equal what the next request renders */
@@ -22959,6 +23580,11 @@ static void ds4_server_unit_tests_run(void) {
     test_qwen_parallel_tool_calls_parse_and_replay();
     test_qwen_plain_answer_keeps_trailing_whitespace();
     test_qwen_checkpoint_suffix_matches_render();
+    test_qwen4_json_pydumps();
+    test_render_qwen4_chat_prompt_text();
+    test_render_qwen4_history_and_tools();
+    test_qwen4_checkpoint_suffixes_match_render();
+    test_qwen4_reasoning_levels();
     test_qwen_thinking_visible_text_matches_render();
     test_qwen_reasoning_effort_levels();
     test_render_glm_drops_old_reasoning_without_tools();

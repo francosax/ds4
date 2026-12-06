@@ -74174,17 +74174,19 @@ bool ds4_engine_is_qwen4_35b(ds4_engine *e) {
 /* Qwen3.8: the official template's default effort is xhigh; medium adds no text.
  * Qwen4-35B-A3B: always one of xhigh, high (the default), low, off; it has no
  * medium, which maps to high. */
-const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode) {
-    if (ds4_model_is_qwen4_35b()) {
-        switch (mode) {
-        case DS4_THINK_MAX:    return "Reasoning effort is set to xhigh.";
-        case DS4_THINK_HIGH:
-        case DS4_THINK_MEDIUM: return "Reasoning effort is set to high.";
-        case DS4_THINK_LOW:    return "Reasoning effort is set to low.";
-        case DS4_THINK_NONE:   return "Reasoning effort is set to off.";
-        }
-        return "Reasoning effort is set to high.";
+const char *ds4_qwen4_35b_reasoning_effort_text(ds4_think_mode mode) {
+    switch (mode) {
+    case DS4_THINK_MAX:    return "Reasoning effort is set to xhigh.";
+    case DS4_THINK_HIGH:
+    case DS4_THINK_MEDIUM: return "Reasoning effort is set to high.";
+    case DS4_THINK_LOW:    return "Reasoning effort is set to low.";
+    case DS4_THINK_NONE:   return "Reasoning effort is set to off.";
     }
+    return "Reasoning effort is set to high.";
+}
+
+const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode) {
+    if (ds4_model_is_qwen4_35b()) return ds4_qwen4_35b_reasoning_effort_text(mode);
     switch (mode) {
     case DS4_THINK_HIGH:
     case DS4_THINK_MAX:  return DS4_QWEN4_REASONING_XHIGH;
