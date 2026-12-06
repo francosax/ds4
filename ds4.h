@@ -311,6 +311,11 @@ bool ds4_engine_is_glm53(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
 /* Qwen4-35B-A3B: same family as Qwen3.8, with the Qwen4 chat protocol. */
 bool ds4_engine_is_qwen4_35b(ds4_engine *e);
+/* Rendered Qwen4 chat text brackets every data segment with these two bytes
+ * (never valid in UTF-8). ds4_tokenize_rendered_chat() tokenizes what is
+ * between them as plain text, without control tokens, and drops the bytes. */
+#define DS4_CHAT_DATA_OPEN  "\xfe"
+#define DS4_CHAT_DATA_CLOSE "\xff"
 /* Qwen reasoning-effort system instruction for a think mode. Qwen3.8: NULL
  * when the level adds none. Qwen4: never NULL (off is an instruction too). */
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode);

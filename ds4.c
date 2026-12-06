@@ -45322,9 +45322,51 @@ static void tokenize_span(const ds4_vocab *vocab, const char *p, size_t n, token
     free(tmp);
 }
 
+/* Qwen4 rendered chat: the reference encoder tokenizes segment by segment.
+ * Data (system, user and tool text, reasoning, content, tool schemas, call
+ * bodies) never becomes a control token, and every segment boundary is a
+ * token boundary. The renderer brackets each data segment with
+ * DS4_CHAT_DATA_OPEN / DS4_CHAT_DATA_CLOSE, two bytes that cannot occur in
+ * UTF-8 text; they emit no token. Text that starts inside a data segment (a
+ * suffix re-tokenized by a cache tier) shows a close with no open before it:
+ * everything up to that close is data. */
+static void tokenize_rendered_chat_segments(const ds4_vocab *vocab, const char *text,
+                                            token_vec *out) {
+    bool data = false;
+    for (const char *q = text; *q; q++) {
+        if (*q == DS4_CHAT_DATA_OPEN[0]) break;
+        if (*q == DS4_CHAT_DATA_CLOSE[0]) { data = true; break; }
+    }
+    const char *span = text;
+    const char *p = text;
+    while (*p) {
+        if (*p == DS4_CHAT_DATA_OPEN[0] || *p == DS4_CHAT_DATA_CLOSE[0]) {
+            tokenize_span(vocab, span, (size_t)(p - span), out);
+            data = *p == DS4_CHAT_DATA_OPEN[0];
+            span = ++p;
+            continue;
+        }
+        int token = -1;
+        size_t len = 0;
+        if (!data && special_token_at(vocab, p, &token, &len)) {
+            tokenize_span(vocab, span, (size_t)(p - span), out);
+            token_vec_push(out, token);
+            p += len;
+            span = p;
+            continue;
+        }
+        p++;
+    }
+    tokenize_span(vocab, span, (size_t)(p - span), out);
+}
+
 static void tokenize_rendered_chat_vocab(const ds4_vocab *vocab, const char *text,
                                          token_vec *out) {
     if (!text) text = "";
+    if (ds4_model_is_qwen4_35b()) {
+        tokenize_rendered_chat_segments(vocab, text, out);
+        return;
+    }
 
     const char *span = text;
     const char *p = text;
