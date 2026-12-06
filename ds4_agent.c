@@ -9866,9 +9866,24 @@ static int agent_compact_tail_start(agent_worker *w, int bottom, int sys_len) {
     if (tail_budget > AGENT_COMPACT_TAIL_CAP_TOKENS)
         tail_budget = AGENT_COMPACT_TAIL_CAP_TOKENS;
     if (tail_budget < 1) tail_budget = 1;
+    /* ChatML has no user marker of its own: any turn start is a clean cut,
+     * and a tail that begins between turns would belong to no role. */
     int user_id = agent_special_token_id(w->engine,
+        ds4_engine_is_qwen4(w->engine) ? "<|im_start|>" :
         ds4_engine_is_glm_dsa(w->engine) ? "<|user|>" : "<｜User｜>");
     return agent_compact_tail_boundary(&w->transcript, bottom, sys_len, tail_budget, user_id);
+}
+
+/* The note that precedes a tail cut in the middle of a message. In ChatML the
+ * turn stays open, so the fragment (which ends with the close of the message
+ * it came from) completes it instead of following a closed turn. */
+static void agent_compact_append_fragment_note(agent_worker *w, ds4_tokens *out) {
+    static const char note[] = "[Verbatim tail of the previous conversation; it may begin mid-message.]\n";
+    ds4_chat_append_message(w->engine, out, "user", note);
+    if (!ds4_engine_is_qwen4(w->engine)) return;
+    const int im_end = agent_special_token_id(w->engine, "<|im_end|>");
+    while (out->len > 0 && out->v[out->len - 1] != im_end) out->len--;
+    if (out->len > 0) out->len--;
 }
 
 static void agent_tokens_append_range(ds4_tokens *dst, const ds4_tokens *src,
@@ -10150,10 +10165,11 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         ds4_chat_append_assistant_prefix(w->engine, &compacted,
             in_think ? DS4_THINK_HIGH : DS4_THINK_NONE);
     } else if (tail_start < bottom &&
-        w->transcript.v[tail_start] != ds4_token_user(w->engine) &&
-        w->transcript.v[tail_start] != ds4_token_assistant(w->engine)) {
-        ds4_chat_append_message(w->engine, &compacted, "user",
-            "[Verbatim tail of the previous conversation; it may begin mid-message.]\n");
+        (ds4_engine_is_qwen4(w->engine) ?
+             w->transcript.v[tail_start] != agent_special_token_id(w->engine, "<|im_start|>") :
+             (w->transcript.v[tail_start] != ds4_token_user(w->engine) &&
+              w->transcript.v[tail_start] != ds4_token_assistant(w->engine)))) {
+        agent_compact_append_fragment_note(w, &compacted);
     }
     const int tail_dst_start = compacted.len;
     if (open_assistant && resumed_start < 0)
