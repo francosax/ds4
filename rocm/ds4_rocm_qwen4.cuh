@@ -1481,9 +1481,12 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     const uint64_t stride = row_bytes(type, K);
     if (!stride) return 0;
     // Preserve the FP32 accumulation tree while overlapping four scalar loads.
-    if (ds4_rocm_is_gfx1151() && type == 0 && T >= 1 && T <= 3 && K == 2560 && (M == 48 || M == 512) && !((uintptr_t)x&15) && !((uintptr_t)w&3)) {
+    /* Qwen3.8: 2560 -> 48 (GDN gates) and 512 (router); Qwen4-35B: 2048 -> 32 and 256. */
+    if (ds4_rocm_is_gfx1151() && type == 0 && T >= 1 && T <= 3 &&
+        ((K == 2560 && (M == 48 || M == 512)) || (K == 2048 && (M == 32 || M == 256))) &&
+        !((uintptr_t)x&15) && !((uintptr_t)w&3)) {
 #define QWEN_F32_PREFETCH(ROWS) \
-        if (M == 48) matvec_f32_prefetch<ROWS,4><<<(M+3)/4,128,0,0>>>(out,w,x,T,K,M,stride); \
+        if (M <= 48) matvec_f32_prefetch<ROWS,4><<<(M+3)/4,128,0,0>>>(out,w,x,T,K,M,stride); \
         else matvec_f32_prefetch<ROWS,2><<<(M+1)/2,64,0,0>>>(out,w,x,T,K,M,stride)
         if (T == 1) { QWEN_F32_PREFETCH(1); }
         else if (T == 2) { QWEN_F32_PREFETCH(2); }
@@ -1494,28 +1497,30 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     // Ordered prefetch shares each dequantized Q8 weight across MTP rows.
     if (ds4_rocm_is_gfx1151() && T <= 3 && !((uintptr_t)x&15) && !((uintptr_t)w&7)) {
         // The wide vocabulary projection amortizes its weight read across verification rows.
-        if (type == 8 && T > 1 && K == 2560 && M == 248320) {
+        if (type == 8 && T > 1 && (K == 2560 || K == 2048) && M == 248320) {
             if (T == 2) matvec_prefetch<8,2,1,false,1,1><<<M,32,0,0>>>(out,w,x,T,K,M,stride);
             else matvec_prefetch<8,4,1,false,2,4><<<(M+1)/2,32,0,0>>>(out,w,x,T,K,M,stride);
             return launched();
         }
-        if (type == 8 && T > 1 && ((K == 2560 && (M == 128 || M == 512 || M == 6144 || M == 10240 || M == 12288)) || ((K == 6144 || K == 5120) && M == 2560))) {
+        if (type == 8 && T > 1 && ((K == 2560 && (M == 128 || M == 512 || M == 6144 || M == 10240 || M == 12288)) || ((K == 6144 || K == 5120) && M == 2560) ||
+                                   (K == 2048 && (M == 512 || M == 2048 || M == 4096 || M == 8192)) || (K == 4096 && M == 2048))) {
             if (T == 2) matvec_prefetch<8,2,1><<<M,32,0,0>>>(out,w,x,T,K,M,stride);
             else matvec_prefetch<8,4,1><<<M,32,0,0>>>(out,w,x,T,K,M,stride);
             return launched();
         }
-        if (type == 1 && T == 1 && M == 320 && K == 10240) {
-            matvec_prefetch<1,1,8,true><<<40,256,40960,0>>>(out,w,x,T,K,M,stride);
+        /* hyper-connection down: Qwen3.8 10240 -> 320, Qwen4-35B 8192 -> 256 */
+        if (type == 1 && T == 1 && ((M == 320 && K == 10240) || (M == 256 && K == 8192))) {
+            matvec_prefetch<1,1,8,true><<<M/8,256,K*sizeof(float),0>>>(out,w,x,T,K,M,stride);
             return launched();
         }
-        if (type == 1 && M == 4 && K == 10240) {
+        if (type == 1 && M == 4 && (K == 10240 || K == 8192)) {
             if (T == 1) matvec_prefetch<1,1,2><<<2,64,0,0>>>(out,w,x,T,K,M,stride);
             else if (T == 2) matvec_prefetch<1,2,2><<<2,64,0,0>>>(out,w,x,T,K,M,stride);
             else matvec_prefetch<1,4,2><<<2,64,0,0>>>(out,w,x,T,K,M,stride);
             return launched();
         }
     }
-    if (type == 1 && T > 1 && T <= 8 && M == 320 && K == 10240 &&
+    if (type == 1 && T > 1 && T <= 8 && ((M == 320 && K == 10240) || (M == 256 && K == 8192)) &&
         !((uintptr_t)x&15) && !((uintptr_t)w&7) && ds4_rocm_is_gfx1151()) {
         if (T == 2) matvec_f16_input_first<2,1,1><<<M,32,0,0>>>(out,w,x,T,K,M,stride);
         else if (T <= 4) matvec_f16_input_first<4,1,1><<<M,32,0,0>>>(out,w,x,T,K,M,stride);
