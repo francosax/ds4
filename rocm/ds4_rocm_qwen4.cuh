@@ -1428,6 +1428,126 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *
     }
 }
 
+/* The same tiles for Q8_0 weights. An int8 code is exact in BF16, so each
+ * 32-column block multiplies as integers and its F16 scale is applied to
+ * the block's partial sums; no weight is rounded. A row's blocks are 34
+ * bytes: half the traffic of the BF16 matrix. */
+template<unsigned F, bool Full = false>
+__global__ __launch_bounds__(256) void dense_q8_wmma(float *out, const float *x,
+        const char *w, unsigned T, unsigned K, unsigned M) {
+    using bfloat16x16 = __bf16 __attribute__((ext_vector_type(16)));
+    using bfloat16x8 = __bf16 __attribute__((ext_vector_type(8)));
+    using bfloat16x4 = __bf16 __attribute__((ext_vector_type(4)));
+    using float32x4 = float __attribute__((ext_vector_type(4)));
+    const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    constexpr unsigned rows = 64 * F, tokens = 32 * F, depth = 64;
+    const unsigned r0 = (blockIdx.x + blockIdx.z * gridDim.x) * rows;
+    const unsigned t0 = blockIdx.y * tokens;
+    const unsigned wr = (wave % 4) * 16 * F, wt = (wave / 4) * 16 * F;
+    const uint64_t rb = (uint64_t)K / 32 * 34;
+    __shared__ __bf16 a[rows][depth+8], hi[tokens][depth+8], lo[tokens][depth+8];
+    __shared__ float scale[rows][2];
+    float8 major[F][F] = {}, minor[F][F] = {};
+    constexpr unsigned na = rows * depth / 2048, nb = tokens * depth / 1024;
+    uint64_t aw[na];
+    float32x4 bx[nb];
+    __half as = __float2half(0.0f);
+    auto fetch = [&](unsigned k0) {
+        #pragma unroll
+        for (unsigned i = 0; i < na; ++i) {
+            const unsigned idx = tid * 8 + i * 2048, r = r0 + idx / depth, k = idx % depth;
+            aw[i] = 0;
+            if (Full || r < M)
+                __builtin_memcpy(&aw[i], w + (uint64_t)r*rb + (uint64_t)(k0/32 + k/32)*34 + 2 + k%32, sizeof(aw[i]));
+        }
+        if (tid < rows * 2) {
+            const unsigned r = r0 + tid / 2;
+            as = __float2half(0.0f);
+            if (Full || r < M) __builtin_memcpy(&as, w + (uint64_t)r*rb + (uint64_t)(k0/32 + tid%2)*34, sizeof(as));
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < nb; ++i) {
+            const unsigned idx = tid * 4 + i * 1024, t = t0 + idx / depth;
+            bx[i] = {};
+            if (Full || t < T) __builtin_memcpy(&bx[i], x + (uint64_t)t*K + k0 + idx%depth, sizeof(bx[i]));
+        }
+    };
+    fetch(0);
+    for (unsigned k0 = 0; k0 < K; k0 += depth) {
+        #pragma unroll
+        for (unsigned i = 0; i < na; ++i) {
+            const unsigned idx = tid * 8 + i * 2048;
+            bfloat16x8 codes;
+            #pragma unroll
+            for (unsigned j = 0; j < 8; j++) codes[j] = (__bf16)(float)(int8_t)(aw[i] >> (8 * j));
+            __builtin_memcpy(&a[idx/depth][idx%depth], &codes, sizeof(codes));
+        }
+        if (tid < rows * 2) scale[tid/2][tid%2] = __half2float(as);
+        #pragma unroll
+        for (unsigned i = 0; i < nb; ++i) {
+            const unsigned idx = tid * 4 + i * 1024, t = idx/depth, k = idx%depth;
+            const float32x4 v = bx[i];
+            bfloat16x4 high, low;
+            #pragma unroll
+            for (unsigned j = 0; j < 4; j++) {
+                const unsigned bits = __float_as_uint(v[j]);
+                const float h = __uint_as_float(bits & 0xffff0000u);
+                high[j] = __builtin_bit_cast(__bf16, (uint16_t)(bits >> 16));
+                low[j] = (__bf16)(v[j] - h);
+            }
+            __builtin_memcpy(&hi[t][k], &high, sizeof(high));
+            __builtin_memcpy(&lo[t][k], &low, sizeof(low));
+        }
+        __syncthreads();
+        if (k0 + depth < K) fetch(k0 + depth);
+        #pragma unroll
+        for (unsigned b = 0; b < 2; b++) {
+            float8 pmajor[F][F] = {}, pminor[F][F] = {};
+            #pragma unroll
+            for (unsigned k = b * 32; k < b * 32 + 32; k += 16) {
+                bfloat16x16 av[F], high[F], low[F];
+                #pragma unroll
+                for (unsigned i = 0; i < F; i++) {
+                    const unsigned r = wr + i*16 + lane%16, t = wt + i*16 + lane%16;
+                    __builtin_memcpy(&av[i], &a[r][k], sizeof(av[i]));
+                    __builtin_memcpy(&high[i], &hi[t][k], sizeof(high[i]));
+                    __builtin_memcpy(&low[i], &lo[t][k], sizeof(low[i]));
+                }
+                #pragma unroll
+                for (unsigned i = 0; i < F; i++) {
+                    #pragma unroll
+                    for (unsigned j = 0; j < F; j++) {
+                        pmajor[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(high[j], av[i], pmajor[i][j]);
+                        pminor[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(low[j], av[i], pminor[i][j]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (unsigned i = 0; i < F; i++) {
+                const float s = scale[wr + i*16 + lane%16][b];
+                #pragma unroll
+                for (unsigned j = 0; j < F; j++) {
+                    major[i][j] += pmajor[i][j] * s;
+                    minor[i][j] += pminor[i][j] * s;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < F; i++) {
+        #pragma unroll
+        for (unsigned j = 0; j < F; j++) {
+            const unsigned r = r0 + wr + i*16 + lane%16;
+            #pragma unroll
+            for (unsigned l = 0; l < 8; l++) {
+                const unsigned t = t0 + wt + j*16 + l*2 + lane/16;
+                if (Full || (t < T && r < M)) out[(uint64_t)t*M+r] = major[i][j][l] + minor[i][j][l];
+            }
+        }
+    }
+}
+
 static int dense_f16_blas(float *out, const float *x, const __half *w,
         unsigned T, unsigned K, unsigned M) {
     const uint64_t xn = (uint64_t)T*K;
@@ -2211,6 +2331,21 @@ extern "C" int ds4_gpu_qwen4_dense_mm_tensor(ds4_gpu_tensor *out, const ds4_gpu_
         } else {
             dense_bf16_wmma<1><<<dim3((M+63)/64, (T+31)/32),256,0,0>>>(
                 (float *)out->ptr, (const float *)x->ptr, (const __bf16 *)w, T, K, M);
+        }
+        return launched();
+    }
+    if (type == 8 && T >= 32 && M >= 32 && bf16_tiles >= 8 && !(K % 64) &&
+        ds4_rocm_is_gfx1151() && !g_quality_mode && !getenv("DS4_QWEN4_Q8_BLAS")) {
+        if (!(T % 64) && !(M % 128) && bf16_tiles >= 128) {
+            const unsigned groups = M > 4096 && !(M % 2048) ? M / 2048 : 1;
+            dense_q8_wmma<2,true><<<dim3(M/128/groups, T/64, groups),256,0,0>>>(
+                (float *)out->ptr, (const float *)x->ptr, w, T, K, M);
+        } else if (T >= 64 && M >= 128 && bf16_tiles >= 128) {
+            dense_q8_wmma<2><<<dim3((M+127)/128, (T+63)/64),256,0,0>>>(
+                (float *)out->ptr, (const float *)x->ptr, w, T, K, M);
+        } else {
+            dense_q8_wmma<1><<<dim3((M+63)/64, (T+31)/32),256,0,0>>>(
+                (float *)out->ptr, (const float *)x->ptr, w, T, K, M);
         }
         return launched();
     }
