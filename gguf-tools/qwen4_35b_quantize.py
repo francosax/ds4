@@ -23,7 +23,12 @@ from qwen4_pack_to_qwen4exp import Reader, kv_bytes, tnbytes, w_str
 SOURCE = "Qwen/Qwen4-35B-A3B"
 NGRAM = "per_layer_token_embd.weight"
 ROUTED = re.compile(r"blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
-BF16, Q4_K, MXFP4 = 30, 12, 39
+# Matrices every token multiplies: at Q8_0 a decode step reads half the bytes.
+# The token and n-gram tables are row lookups and stay BF16.
+DENSE = re.compile(r"(output|output_hc_(down|up)|blk\.\d+\.(attn_(qkv_gate|q|k|v|output)|ssm_out|"
+                   r"hc_(attn|ffn)_(down_inject|up)|ffn_(gate|up|down)_shexp|ple_(key|value)|"
+                   r"nextn\.(eh_proj|hc_head_(down|up))))\.weight$")
+BF16, Q4_K, MXFP4, Q8_0 = 30, 12, 39, 8
 
 
 def align(n, step):
@@ -53,7 +58,7 @@ def quantize(args):
                      ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
     pack.restype = ctypes.c_size_t
     lib.ggml_quantize_init.argtypes = [ctypes.c_int]
-    for kind in (Q4_K, MXFP4):
+    for kind in (Q4_K, MXFP4, Q8_0):
         lib.ggml_quantize_init(kind)
 
     model, imatrix = Reader(str(args.input)), Reader(str(args.imatrix))
@@ -74,6 +79,8 @@ def quantize(args):
                 raise ValueError(f"{key} conflicts with the input GGUF")
             meta[key] = (8, value)
     meta["ds4.qwen4.routed_down_type"] = (8, args.down)
+    if args.dense != "bf16":
+        meta["ds4.qwen4.dense_type"] = (8, args.dense)
     names = [name for name in model.tensors if name != NGRAM] + [NGRAM]
     table_type, table_dims, table_offset = model.tensors[NGRAM]
     if table_type != BF16 or table_dims != [128, 160003584]:
@@ -92,7 +99,7 @@ def quantize(args):
             if kind != BF16 or dims != ([512, 2048, 256] if part == "down" else [2048, 512, 256]):
                 raise ValueError("unexpected routed tensor " + name)
     plan = []
-    pos = 0
+    pos = dense = 0
     header = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(names), len(meta)))
     for k, (t, v) in meta.items():
         header.extend(kv_bytes(k, t, v))
@@ -102,6 +109,11 @@ def quantize(args):
         kind = original
         if match:
             kind = MXFP4 if match[2] == "down" and args.down == "mxfp4" else Q4_K
+        elif args.dense == "q8_0" and DENSE.fullmatch(name):
+            if original != BF16 or len(dims) != 2 or dims[0] % 32:
+                raise ValueError("unexpected dense tensor " + name)
+            kind = Q8_0
+            dense += 1
         pos = align(pos, 16384)
         count = tnbytes(kind, math.prod(dims))
         plan.append((name, original, kind, dims, model.data_start + offset, pos, count))
@@ -127,6 +139,18 @@ def quantize(args):
                         raise EOFError(name)
                     out.write(data)
                     left -= len(data)
+                continue
+            if kind == Q8_0:
+                width, rows = dims
+                model.f.seek(offset)
+                bf16 = np.fromfile(model.f, dtype="<u2", count=width * rows).reshape(rows, width)
+                values = bf16_to_f32(bf16)
+                if not np.isfinite(values).all():
+                    raise ValueError("nonfinite values in " + name)
+                data = np.empty(count, dtype=np.uint8)
+                if pack(kind, values.ctypes.data, data.ctypes.data, 0, rows, width, None) != count:
+                    raise ValueError("quantized size mismatch: " + name)
+                out.write(data)
                 continue
             width, rows, experts = dims
             stride = width * rows * 2
@@ -184,7 +208,8 @@ def quantize(args):
     # Publish without replacing a target another process might have installed.
     os.link(pending, dest)
     pending.unlink()
-    print(f"{dest}: {dest.stat().st_size} bytes, calibrated {total_hits}/{total_rows} Q4_K expert projections")
+    print(f"{dest}: {dest.stat().st_size} bytes, calibrated {total_hits}/{total_rows} Q4_K expert projections" +
+          (f", {dense} dense matrices at Q8_0" if dense else ""))
 
 
 if __name__ == "__main__":
@@ -194,6 +219,8 @@ if __name__ == "__main__":
     parser.add_argument("--library", type=Path, required=True, help="llama.cpp libggml-base")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--down", choices=["mxfp4", "q4_k"], default="q4_k")
+    parser.add_argument("--dense", choices=["bf16", "q8_0"], default="bf16",
+                        help="type of the dense projections; q8_0 halves the bytes a decode step reads")
     parser.add_argument("--source-revision", help="record the official Qwen checkpoint commit used to build the input GGUF")
     parser.add_argument("--threads", type=int, default=8)
     args = parser.parse_args()
