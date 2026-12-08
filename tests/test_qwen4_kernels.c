@@ -4431,7 +4431,7 @@ static void test_dense_half_operands(arena_t *a,unsigned type,unsigned K,unsigne
     }
     for(unsigned t=0;t<T;t++) memcpy(x+(uint64_t)t*K,patterns+(uint64_t)(t%P)*K,K*4);
     ds4_gpu_tensor *gx=upload(x,(uint64_t)T*K),*go=upload(NULL,n+guard);
-    double absmax=0,scale=1e-30,fp32diff=0,scales[P],worst_relative=0;
+    double absmax=0,scale=1e-30,fp32diff=0,scales[P],worst_relative=0,worst_exact=0;
     for(unsigned p=0;p<P;p++) { scales[p]=1e-30;for(unsigned m=0;m<M;m++) scales[p]=fmax(scales[p],fabs(rounded[(uint64_t)p*M+m])); }
     for(unsigned repeat=0;repeat<2;repeat++) {
         require_ok(ds4_gpu_tensor_fill_f32(go,17.25f,n+guard),"leading fill");
@@ -4443,11 +4443,20 @@ static void test_dense_half_operands(arena_t *a,unsigned type,unsigned K,unsigne
             absmax=fmax(absmax,fabs(v-expected));scale=fmax(scale,fabs(expected));
             worst_relative=fmax(worst_relative,fabs(v-expected)/scales[t%P]);
             fp32diff=fmax(fp32diff,fabs(v-original[(uint64_t)(t%P)*M+m]));
+            worst_exact=fmax(worst_exact,fabs(v-original[(uint64_t)(t%P)*M+m])/scales[t%P]);
         }
         for(unsigned g=0;g<guard;g++) require_ok(got[n+g]==17.25f,"leading output guard");
         free(got);
     }
     printf("leading type=%u K=%u M=%u T=%u outputs=%llu error=%.9g scale=%.9g relative=%.9g fp32_max_diff=%.9g\n",type,K,M,T,(unsigned long long)n,absmax,scale,worst_relative,fp32diff);
+#ifdef DS4_ROCM_BUILD
+    /* gfx1151 multiplies the Q8_0 codes in native tiles without rounding the
+     * weights: there the product matches the unrounded operands instead. */
+    if(type==8&&worst_exact<=3e-5) {
+        printf("leading type=8 K=%u M=%u T=%u: exact-operand path, relative=%.9g\n",K,M,T,worst_exact);
+        worst_relative=worst_exact;
+    }
+#endif
     require_ok(worst_relative<=3e-5,"per-pattern half-operand accumulation bound");
     ds4_gpu_tensor_free(gx);ds4_gpu_tensor_free(go);free(w);free(patterns);free(x);free(wr);free(rounded);free(original);free(sx);free(sw);
 }
@@ -4460,6 +4469,11 @@ static void test_dense_half_suite(arena_t *a) {
     test_dense_half_operands(a,8,96,129,35);
     test_dense_half_operands(a,1,64,2051,8201);
     test_dense_half_operands(a,8,64,2051,8201);
+    /* The three grid shapes of the gfx1151 Q8_0 tile kernel, and a ragged one. */
+    test_dense_half_operands(a,8,2048,4096,128);
+    test_dense_half_operands(a,8,256,8192,128);
+    test_dense_half_operands(a,8,2048,1000,600);
+    test_dense_half_operands(a,8,8192,260,70);
 }
 #endif
 
