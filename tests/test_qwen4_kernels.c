@@ -4798,6 +4798,8 @@ int main(void) {
     test_moe(&arena, 16, 10, 2560, 640, 1, 12u);
     test_moe(&arena, 16, 10, 2560, 640, 2, 12u);
     test_moe_types(&arena, 16, 10, 2560, 640, 2, 12u, 39u);
+    /* Qwen4-35B widths with a Q8_0 shared expert: the unrolled Q4_K rows. */
+    for (uint32_t T = 1; T <= 3; T++) test_moe_types(&arena, 8, 8, 2048, 512, T, 12u, 12u);
     test_moe_types(&arena, 16, 10, 2560, 640, 1, 16u, 10u);
     test_moe_types(&arena, 16, 10, 2560, 640, 37, 16u, 10u);
     test_moe_types(&arena, 8, 6, 256, 256, 9, 16u, 10u);
