@@ -1209,6 +1209,40 @@ __global__ void matvec_q8(float *out, const char *w, const float *x,
     }
 }
 
+/* A Q8_0 matrix with few long rows (the 35B hyper-connection width) leaves
+ * most compute units idle with four rows per block. Give each row its own
+ * block and keep eight loads in flight, as matvec_bf16 does, with the
+ * per-lane dot of matvec_q8. */
+template<unsigned K, unsigned T>
+__global__ __launch_bounds__(32) void matvec_q8_narrow(float *out, const char *w,
+        const float *x, unsigned M) {
+#pragma clang fp reassociate(off)
+    const unsigned row = blockIdx.x;
+    const char *wr = w + (uint64_t)row * (K / 32 * 34);
+    float acc[T] = {};
+    #pragma clang loop unroll_count(T == 3 ? 4 : 8)
+    for (unsigned i = threadIdx.x * 4; i < K; i += 128) {
+        const char *b = wr + (i / 32) * 34;
+        const float scale = __half2float(*(const __half *)b);
+        const uint16_t *q = (const uint16_t *)(b + 2 + i % 32);
+        const unsigned q01 = q[0], q23 = q[1];
+        #pragma unroll
+        for (unsigned t = 0; t < T; ++t) {
+            const float4 v = *(const float4 *)(x + (uint64_t)t * K + i);
+            float part = (float)(int8_t)q01 * v.x;
+            part += (float)(int8_t)(q01 >> 8) * v.y;
+            part += (float)(int8_t)q23 * v.z;
+            part += (float)(int8_t)(q23 >> 8) * v.w;
+            acc[t] += part * scale;
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < T; ++t) {
+        const float v = sum(acc[t]);
+        if (!threadIdx.x) out[(uint64_t)t * M + row] = v;
+    }
+}
+
 static int matvec_dispatch(float *out, const char *w, const float *x,
                            unsigned type, unsigned T, unsigned K, unsigned M) {
     const dim3 grid((M + 3) / 4, T);
@@ -1232,6 +1266,12 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
         if (T == 1) router_logits<1><<<64,128>>>(out, gate, x);
         else if (T == 2) router_logits<2><<<64,128>>>(out, gate, x);
         else router_logits<3><<<64,128>>>(out, gate, x);
+        return launched();
+    }
+    if (type == 8 && K == 8192 && T <= 3 && !((uintptr_t)x&15) && !getenv("DS4_QWEN4_NO_Q8_NARROW")) {
+        if (T == 1) matvec_q8_narrow<8192,1><<<M,32>>>(out, w, x, M);
+        else if (T == 2) matvec_q8_narrow<8192,2><<<M,32>>>(out, w, x, M);
+        else matvec_q8_narrow<8192,3><<<M,32>>>(out, w, x, M);
         return launched();
     }
     if (type == 8 && T <= 8 && !((uintptr_t)x&15)) {

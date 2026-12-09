@@ -4255,6 +4255,7 @@ static void bench_dispatch(arena_t *a) {
 static void test_verify_gemv(arena_t *a, uint32_t K, uint32_t M, uint32_t type) {
     double *shadow;
     const uint64_t off = type == 30 ? arena_bf16(a, (uint64_t)K * M, &shadow, 0.05f)
+                       : type == 8 ? arena_q8_0(a, M, K, &shadow, 0.05f)
                                    : arena_f32(a, (uint64_t)K * M, &shadow, -0.05f, 0.05f);
     free(shadow);
     float *x = rand_vec(3 * K, 1.0f);
@@ -4898,6 +4899,8 @@ int main(void) {
     test_verify_gemv(&arena, 4096, 41, 30);
     test_verify_gemv(&arena, 8192, 41, 30);
     test_verify_gemv(&arena, 2048, 256, 0);
+    test_verify_gemv(&arena, 8192, 41, 8);
+    test_verify_gemv(&arena, 8192, 256, 8);
     printf("all qwen4 kernel tests passed\n");
     return 0;
 }
