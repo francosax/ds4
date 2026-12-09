@@ -4279,6 +4279,19 @@ static void test_verify_gemv(arena_t *a, uint32_t K, uint32_t M, uint32_t type) 
                    "verification and single-row projections must agree");
         free(batch);
     }
+    if (type == 8) {
+        /* The one-wave-per-row kernel must reproduce the plain Q8_0 rows. */
+        setenv("DS4_QWEN4_NO_Q8_NARROW", "1", 1);
+        for (unsigned T = 1; T <= 3; T++) {
+            require_ok(ds4_gpu_qwen4_multi_gemv_tensor(gx, T, K, 1, &go, a->base, a->size,
+                                                      &off, &type, &M), "plain Q8_0 projection");
+            float *plain = download(go, T * M);
+            require_ok(!memcmp(plain, single, T * M * sizeof(float)),
+                       "narrow and plain Q8_0 projections must agree");
+            free(plain);
+        }
+        unsetenv("DS4_QWEN4_NO_Q8_NARROW");
+    }
     printf("  verify type=%u K=%u M=%u: byte-exact projections for T=1,2,3\n", type, K, M);
     ds4_gpu_tensor_free(go);
     ds4_gpu_tensor_free(gx);
