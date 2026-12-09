@@ -549,6 +549,8 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
          * across blocks while keeping the per-lane FP32 sums in order. */
         if (st == 30 && K == (down ? 512u : 2048u)) { QWEN_MOE_WIDTH(12, true, 512, 2048); }
         else if (st == 30) { QWEN_MOE_CALL(12, true); }
+        /* A Q8_0 shared expert keeps the same unrolled routed rows. */
+        else if (st == 8 && K == (down ? 512u : 2048u)) { QWEN_MOE_WIDTH(12, false, 512, 2048); }
         else { QWEN_MOE_CALL(12, false); }
         break;
     QWEN_MOE(16); QWEN_MOE(30); QWEN_MOE(39);
