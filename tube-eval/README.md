@@ -18,35 +18,70 @@ Fixed text, teacher forcing: every model scores the same tokens and dumps the fu
   and applied to the other half. A position of X is "out" when its KL is above the band.
 - Statistic: out-of-tube positions of X divided by those of BASE, 95% interval by resampling windows.
 
-Decision rule, written before the validation runs (`qwen4-tube-verdict.py`, top of file):
+Decision rule (`qwen4-tube-verdict.py`, top of file). Version 1 was written before the first validation runs;
+version 2 (same day) changes only how the tube is calibrated, and was tested on two cases not seen before:
 
 1. A window is dropped when a REF re-execution has more than 5% of its positions out of the tube.
-2. ACCEPTED if the upper limit of the ratio is <= 1.20; REJECTED if the lower limit is > 1.00 and the upper
-   limit is > 1.20; UNDECIDED otherwise.
-3. Null test: BASE executed again must be ACCEPTED with 1 inside the interval, or the bench is not valid.
+2. The split of the windows into fitting half and scoring half is repeated 101 times at random (fixed seed);
+   ratio and interval limits are the median over the splits. With a single split the ratio of borderline cases
+   moved by +-0.04 depending on the split, more than their distance from the margin, and the interval did not
+   account for it.
+3. ACCEPTED if the upper limit of the ratio is <= 1.20; REJECTED if the lower limit is > 1.00 and the upper
+   limit is > 1.20; UNDECIDED otherwise. A verdict that fewer than 90% of the single splits agree with is
+   flagged "borderline".
+4. Null test: BASE executed again must be ACCEPTED with 1 inside the interval, or the bench is not valid.
 
 ## Results (2026-12-11, Ryzen AI Max+ 395, ROCm 10.1; 23 windows x 1024 positions, prefixes 128 to 32768 tokens)
 
 Noise between two executions of the full BF16: mean KL 0.0026, same top token 98.6%. Upstream recipe: mean KL
-0.0306 (11.8 times the noise). Dense-Q8_0 variant: 0.0306.
+0.0306 (11.8 times the noise). Dense-Q8_0 variant: 0.0306. The two noise executions turned out to be close to
+each other (mean KL 0.0013 between them), so the noise estimate rests on less than two independent samples.
 
-| case | mean KL increase | tube ratio | verdict | mean-KL ratio |
-|---|---|---|---|---|
-| upstream recipe, re-executed (null) | 0% | 0.98 [0.94, 1.01] | accepted | 1.003 [0.988, 1.019] |
-| dense-Q8_0 variant | 0% | 0.98 [0.92, 1.04] | accepted | 1.000 [0.973, 1.021] |
-| variant, layers 16-19 rounded to 6 bits | +5% | 1.05 [0.99, 1.11] | accepted | 1.050 [1.021, 1.078] |
-| variant, layer 16 rounded to 4 bits | +13% | 1.14 [1.07, 1.22] | rejected (borderline) | 1.132 [1.094, 1.180] |
-| variant, layers 16-19 rounded to 5 bits | +19% | 1.28 [1.23, 1.35] | rejected | 1.190 [1.148, 1.246] |
-| variant, all layers rounded to 6 bits | +36% | 1.53 [1.44, 1.66] | rejected | 1.364 [1.316, 1.442] |
-| variant, layers 16-19 rounded to 4 bits | +73% | 2.00 [1.81, 2.26] | rejected | 1.726 [1.619, 1.893] |
+| case | mean KL increase | tube ratio (rule v2) | splits agreeing | verdict | mean-KL ratio |
+|---|---|---|---|---|---|
+| upstream recipe, re-executed, path 2 (null) | 0% | 1.009 [0.975, 1.043] | 100% | accepted | 1.003 [0.988, 1.019] |
+| upstream recipe, re-executed, path 3 (null) | +1% | 1.007 [0.978, 1.037] | 100% | accepted | 1.008 [0.995, 1.023] |
+| dense-Q8_0 variant | 0% | 0.991 [0.928, 1.054] | 100% | accepted | 1.000 [0.973, 1.021] |
+| variant, re-executed, path 2 | 0% | 0.996 [0.930, 1.062] | 100% | accepted | 0.998 [0.972, 1.018] |
+| variant, re-executed, path 3 | 0% | 0.989 [0.922, 1.052] | 100% | accepted | 0.996 [0.968, 1.017] |
+| variant, layers 28-31 rounded to 6 bits | +1% | 1.001 [0.942, 1.066] | 100% | accepted | 1.008 [0.983, 1.031] |
+| variant, layer 30 rounded to 4 bits | +3% | 1.016 [0.951, 1.080] | 100% | accepted | 1.027 [0.996, 1.050] |
+| variant, layers 16-19 rounded to 6 bits | +5% | 1.071 [1.018, 1.128] | 99% | accepted | 1.050 [1.021, 1.078] |
+| variant, layers 4-7 rounded to 5 bits | +9% | 1.173 [1.119, 1.236] | 79% | rejected (borderline) | 1.094 [1.066, 1.123] |
+| variant, layer 16 rounded to 4 bits | +13% | 1.162 [1.104, 1.229] | 87% | rejected (borderline) | 1.132 [1.094, 1.180] |
+| variant, layers 22-25 rounded to 5 bits | +13% | 1.174 [1.110, 1.257] | 94% | rejected | 1.130 [1.103, 1.167] |
+| variant, layers 16-19 rounded to 5 bits | +19% | 1.286 [1.220, 1.372] | 100% | rejected | 1.190 [1.148, 1.246] |
+| variant, all layers rounded to 6 bits | +36% | 1.553 [1.452, 1.707] | 100% | rejected | 1.364 [1.316, 1.442] |
+| variant, layers 16-19 rounded to 4 bits | +73% | 2.045 [1.843, 2.344] | 100% | rejected | 1.726 [1.619, 1.893] |
 
 The injected defects are copies of the variant with the Q8_0 codes of some tensors rounded to fewer levels
-(`gguf-q8-coarsen.py`). Verdicts for the variant and for the 5-bit, all-layer and 4-layer defects do not change
-when any single window is removed. Full output: `verdict-2026-12-11.txt`.
+(`gguf-q8-coarsen.py`). "Path 2" is `--prefill-chunk 256`, "path 3" is `--prefill-chunk 128` with
+`DS4_QWEN4_NO_ATTN_MM=1`. Removing any single window leaves every verdict unchanged, except layer 16 at 4 bits
+(22 of 23). The last null and the layers 22-25 case were run after rule v2 was fixed; the other rows are the
+same data re-scored. Full output: `verdict-2026-12-11-rule-v2.txt`.
 
-Tube versus plain mean KL: the tube gives larger ratios on medium and large defects and rejects the +13% one that
-the mean accepts; the mean has tighter intervals and separates the smallest defect (+5%) from 1 where the tube
-does not. Neither is better everywhere.
+What the numbers say:
+
+- Rejection starts around +9% of mean KL and is clear-cut from +19%; between +9% and +13% it is borderline.
+- Tube versus plain mean KL with the same 1.20 margin: the three defects between +9% and +13% are rejected by
+  the tube and accepted by the mean. The mean has tighter intervals on the null tests.
+- The same defect weighs very differently by depth (41 layers): 5 bits on four layers gives +9% at layers 4-7,
+  +19% at 16-19, +13% at 22-25; 6 bits on layers 28-31 gives +1% against +5% on 16-19; one layer at 4 bits
+  gives +13% at layer 16 and +3% at layer 30.
+- Other statistics of the per-position KL were tried as criteria (`qwen4-tube-moments.py`): the standard
+  deviation is the worst (dominated by a few extreme positions), the median behaves like the tube and gave the
+  same verdict in every case, so it is printed but does not enter the verdict. Injected defects shift the whole
+  distribution multiplicatively and do not widen it (`qwen4-tube-plot.py`).
+- Borderline cases (`qwen4-tube-border.py`, `qwen4-tube-splits.py`): the excess is spread over entropy classes
+  and positions, not concentrated; even in the null test about 500 positions are out only in one model and 500
+  only in the other, against 800 in common, so a borderline excess of about 200 is a small difference over a
+  large turnover.
+- Noise and quantization loss sit in the same positions, those where the reference is uncertain (rank
+  correlation 0.87-0.92 between noise, recipe KL and reference entropy): the KL of a position is mostly a
+  property of the position, which is why the band is per entropy class.
+
+The logit dumps (about 12 GB per model) were deleted after scoring; the verdicts are recomputed from a small
+per-position cache (KL and reference entropy) that is not in this repository.
 
 ## Two things found on the way
 
@@ -62,5 +97,6 @@ does not. Neither is better everywhere.
 
 ## Limits
 
-One model, one corpus, one family of injected defects, plain text only (not chat format). The rule was written
-after seeing the variant and the first control; the 1.20 margin is a choice, not derived.
+One model, one corpus, one family of injected defects, plain text only (not chat format). Rule v1 was written
+after seeing the variant and the first control, rule v2 after seeing twelve cases; the 1.20 margin is a choice,
+not derived.

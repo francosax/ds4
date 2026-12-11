@@ -8,6 +8,11 @@
 #          c5 = layer 16-19 a 5 bit, c6 = layer 16-19 a 6 bit, c1l = solo layer 16 a 4 bit, cd6 = TUTTI i layer a
 #          6 bit (difetto diffuso). Con v3-ctrl (layer 16-19 a 4 bit, gia' fatto) sono cinque difetti graduati.
 #          Ogni copia (64 GB) e' cancellata dopo il suo giro.
+#   var2 e5 l6 l1  SECONDA SERIE (regola R5 sulla mediana, fissata prima): var2 = variante rieseguita con
+#          --prefill-chunk 128 e DS4_QWEN4_NO_ATTN_MM=1 (nulla); e5 = layer 4-7 a 5 bit; l6 = layer 28-31 a 6 bit;
+#          l1 = solo layer 30 a 4 bit. Non sono nei passi di default: `qwen4-tube-validate.sh build var2 e5 l6 l1 clean`.
+#   base2 m5  TERZA SERIE (regola versione 2): base2 = ricetta rieseguita con --prefill-chunk 128 e
+#          DS4_QWEN4_NO_ATTN_MM=1 (nulla); m5 = layer 22-25 a 5 bit. `qwen4-tube-validate.sh build base2 m5 clean`.
 #   clean  toglie la diagnostica e ricompila pulito ("CLEAN OK")
 # Dump in bench/qwen4-35b/equiv/fixed/v3-*, registro tube/validate.log, "tube-validate FINITO" alla fine.
 set -u
@@ -31,6 +36,12 @@ c5)    ctrl v3-c5 "$G/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-c5.gguf" 'blk\.(1[6-9
 c6)    ctrl v3-c6 "$G/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-c6.gguf" 'blk\.(1[6-9])\.' 6; rm -f "$PRJ/ds4/gguf/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-c6.gguf";;
 c1l)   ctrl v3-c1l "$G/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-c1l.gguf" 'blk\.16\.' 4; rm -f "$PRJ/ds4/gguf/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-c1l.gguf";;
 cd6)   ctrl v3-cd6 "$G/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-cd6.gguf" 'blk\.[0-9]+\.' 6; rm -f "$PRJ/ds4/gguf/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-cd6.gguf";;
+var2)  run v3-var2 $RQ EXTRA="--prefill-chunk 128" DS4_QWEN4_NO_ATTN_MM=1;;
+e5)    ctrl v3-e5 "$G/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-e5.gguf" 'blk\.[4-7]\.' 5; rm -f "$PRJ/ds4/gguf/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-e5.gguf";;
+l6)    ctrl v3-l6 "$G/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-l6.gguf" 'blk\.(2[89]|3[01])\.' 6; rm -f "$PRJ/ds4/gguf/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-l6.gguf";;
+l1)    ctrl v3-l1 "$G/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-l1.gguf" 'blk\.30\.' 4; rm -f "$PRJ/ds4/gguf/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-l1.gguf";;
+base2) run v3-base2 $RB EXTRA="--prefill-chunk 128" DS4_QWEN4_NO_ATTN_MM=1;;
+m5)    ctrl v3-m5 "$G/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-m5.gguf" 'blk\.2[2-5]\.' 5; rm -f "$PRJ/ds4/gguf/Qwen4-35B-A3B-1207v-Q4_K-Routed-Q8_0-m5.gguf";;
 clean) ( cd "$R" && git restore -- ds4_cli.c && make clean >/dev/null 2>&1 && make strix-halo -j32 > "$T/rebuild-clean4.log" 2>&1
          [ "$(strings ds4 | grep -c DS4_PPL_)" = 0 ] && [ -z "$(git status --short)" ] ) && log "CLEAN OK (warning $(grep -c 'warning:' "$T/rebuild-clean4.log"), $(git -C "$R" rev-parse --short HEAD))" || log "CLEAN FALLITO";;
 esac; done
