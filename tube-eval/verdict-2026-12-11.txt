@@ -1,0 +1,38 @@
+Verdetto del tubo: REF=v3-ref0 BASE=v3-base; margine 1.2, banda 0.95, soglia di esclusione 5%
+
+R1. Finestre: quota massima di posizioni fuori dal tubo-accettato in una riesecuzione del riferimento
+  sec-16k             30.47%  ESCLUSA
+  escluse 1 (sec-16k); restano 23 finestre, 23552 posizioni
+
+R2-R3. Verdetti (rapporto contro BASE, intervallo al 95%)
+modello          finestre KL/rumore            uscite X/BASE       TUBO            KL media X/BASE      MEDIA
+v3-base1               23      11.9       0.98 [ 0.94, 1.01]  ACCETTATA        1.003 [0.988,1.019]  ACCETTATA   (prova nulla)
+v3-var                 23      11.8       0.98 [ 0.92, 1.04]  ACCETTATA        1.000 [0.973,1.021]  ACCETTATA
+v3-var1                23      11.8       1.00 [ 0.93, 1.07]  ACCETTATA        0.998 [0.972,1.018]  ACCETTATA
+v3-cd6                 23      16.1       1.53 [ 1.44, 1.66]  RIFIUTATA        1.364 [1.316,1.442]  RIFIUTATA
+v3-c6                  23      12.4       1.05 [ 0.99, 1.11]  ACCETTATA        1.050 [1.021,1.078]  ACCETTATA
+v3-c5                  23      14.1       1.28 [ 1.23, 1.35]  RIFIUTATA        1.190 [1.148,1.246]  RIFIUTATA
+v3-ctrl                23      20.4       2.00 [ 1.81, 2.26]  RIFIUTATA        1.726 [1.619,1.893]  RIFIUTATA
+v3-c1l                 23      13.4       1.14 [ 1.07, 1.22]  RIFIUTATA        1.132 [1.094,1.180]  ACCETTATA
+
+Robustezza 1: togliendo una finestra alla volta (taratura rifatta): rapporto minimo-massimo e verdetti
+v3-base1          0.98- 1.02  ACCETTATA 23
+v3-var            0.96- 1.02  ACCETTATA 23
+v3-var1           0.97- 1.04  ACCETTATA 23
+v3-cd6            1.50- 1.59  RIFIUTATA 23
+v3-c6             1.04- 1.10  ACCETTATA 23
+v3-c5             1.23- 1.34  RIFIUTATA 23
+v3-ctrl           1.96- 2.17  RIFIUTATA 23
+v3-c1l            1.12- 1.21  ACCETTATA 1, RIFIUTATA 22
+
+Robustezza 2: due meta' disgiunte del corpus, 200 divisioni a caso (400 mezzi corpus): verdetti
+v3-base1         ACCETTATA 400
+v3-var           ACCETTATA 396, INDECISA 3, RIFIUTATA 1
+v3-var1          ACCETTATA 393, INDECISA 4, RIFIUTATA 3
+v3-cd6           RIFIUTATA 400
+v3-c6            ACCETTATA 272, INDECISA 10, RIFIUTATA 118
+v3-c5            RIFIUTATA 400
+v3-ctrl          RIFIUTATA 400
+v3-c1l           ACCETTATA 37, RIFIUTATA 363
+
+tube-verdict OK
