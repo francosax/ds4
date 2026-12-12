@@ -83,6 +83,35 @@ What the numbers say:
 The logit dumps (about 12 GB per model) were deleted after scoring; the verdicts are recomputed from a small
 per-position cache (KL and reference entropy) that is not in this repository.
 
+## Real cases (2026-12-12, rule v2 unchanged, criteria written before the runs)
+
+Four files made by real recipes instead of injected defects, all scored against the upstream recipe
+(`qwen4-tube-real.sh`). The full BF16 reference had to be executed again because the dumps were gone:
+`qwen4-tube-refcheck.py` found its per-position entropy identical to the cached one on 23 windows of 23, so the
+cached recipe and noise KL still apply (negative control: comparing against the next window reports a mismatch).
+Sanity criterion fixed in advance: the all-8-bit file must be accepted with a ratio below 1.
+
+| case | KL / noise | tube ratio (rule v2) | splits agreeing | verdict | mean-KL ratio |
+|---|---|---|---|---|---|
+| everything at 8 bits, experts included (our converter) | 4.5 | 0.261 [0.227, 0.307] | 100% | accepted | 0.380 [0.350, 0.421] |
+| our own recipe (other converter: experts Q4_K without imatrix, dense and hyper-connection Q8_0) | 12.2 | 1.050 [0.991, 1.109] | 100% | accepted | 1.028 [1.005, 1.052] |
+| upstream recipe with `--down mxfp4` (dense BF16) | 15.2 | 1.390 [1.315, 1.472] | 100% | rejected | 1.289 [1.263, 1.314] |
+| the same with `--dense q8_0` | 15.4 | 1.444 [1.368, 1.526] | 100% | rejected | 1.307 [1.269, 1.346] |
+
+- No real case fell in the borderline band; removing any single window leaves all four verdicts unchanged; tube,
+  mean and median agree on all four.
+- MXFP4 on the down projection is rejected by a wide margin, more than the injected defect of 5 bits on layers
+  16-19. This agrees, on the model output, with the weight-error figures in `docs/QWEN4_35B.md` (11.6-11.9%
+  against 7.1-7.4% for Q4_K).
+- Dense Q8_0 on top of MXFP4 adds little (overlapping intervals), as it does on top of Q4_K.
+- Our own recipe is accepted but distinguishable on the mean KL (+2.8%, 1 outside the interval); on half corpora
+  it is accepted 180 times of 200. It comes from another converter, so the difference is not quantization alone.
+- The all-8-bit file sits 4.5 times the reference noise away from the reference (the recipe 11.9).
+
+The first two files come from another converter and the all-8-bit one carries the older MTP module, which
+fixed-text scoring does not use. Not tried: Q4_K on the dense matrices, other importance matrices. Full output:
+`verdict-2026-12-12-real-cases.txt`.
+
 ## Two things found on the way
 
 - **What is in front of the text changes the measure.** Positions 256-510 of the same text (full BF16):
@@ -97,6 +126,6 @@ per-position cache (KL and reference entropy) that is not in this repository.
 
 ## Limits
 
-One model, one corpus, one family of injected defects, plain text only (not chat format). Rule v1 was written
+One model, one corpus, one family of injected defects plus four real files, plain text only (not chat format). Rule v1 was written
 after seeing the variant and the first control, rule v2 after seeing twelve cases; the 1.20 margin is a choice,
 not derived.

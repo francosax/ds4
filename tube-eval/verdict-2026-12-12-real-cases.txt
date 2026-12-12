@@ -1,0 +1,38 @@
+Verdetto del tubo (regola versione 2): REF=v3-ref0 BASE=v3-base; margine 1.2, banda 0.95, soglia di esclusione 5%, 101 divisioni di taratura
+
+R1. Finestre: quota massima di posizioni fuori dal tubo-accettato in una riesecuzione del riferimento
+  sec-16k             34.83%  ESCLUSA
+  escluse 1 (sec-16k); restano 23 finestre, 23552 posizioni
+
+R2-R3. Verdetti (rapporto contro BASE, intervallo al 95%; tubo = mediana sulle divisioni di taratura)
+modello          finestre KL/rumore              uscite X/BASE div.concordi                   TUBO            KL media X/BASE      MEDIA             mediana X/BASE    MEDIANA concordi
+v3-base1               23      11.9      1.009 [0.975,1.043]         100%              ACCETTATA        1.003 [0.988,1.019]  ACCETTATA        1.011 [0.978,1.047]  ACCETTATA       si   (prova nulla)
+v3-base2               23      11.9      1.007 [0.978,1.037]         100%              ACCETTATA        1.008 [0.995,1.023]  ACCETTATA        1.000 [0.983,1.044]  ACCETTATA       si   (prova nulla)
+v3-var                 23      11.8      0.991 [0.928,1.054]         100%              ACCETTATA        1.000 [0.973,1.021]  ACCETTATA        0.980 [0.952,1.058]  ACCETTATA       si
+v3-r-q8                23       4.5      0.261 [0.227,0.307]         100%              ACCETTATA        0.380 [0.350,0.421]  ACCETTATA        0.373 [0.343,0.431]  ACCETTATA       si
+v3-r-ours              23      12.2      1.050 [0.991,1.109]         100%              ACCETTATA        1.028 [1.005,1.052]  ACCETTATA        1.052 [1.002,1.130]  ACCETTATA       si
+v3-r-mx                23      15.2      1.390 [1.315,1.472]         100%              RIFIUTATA        1.289 [1.263,1.314]  RIFIUTATA        1.277 [1.237,1.417]  RIFIUTATA       si
+v3-r-mxq8              23      15.4      1.444 [1.368,1.526]         100%              RIFIUTATA        1.307 [1.269,1.346]  RIFIUTATA        1.364 [1.287,1.456]  RIFIUTATA       si
+v3-ctrl                23      20.4      2.045 [1.843,2.344]         100%              RIFIUTATA        1.726 [1.619,1.893]  RIFIUTATA        1.885 [1.784,2.057]  RIFIUTATA       si
+
+Robustezza 1: togliendo una finestra alla volta (25 divisioni di taratura ciascuna): rapporto minimo-massimo e verdetti
+v3-base1         1.003-1.018  ACCETTATA 23
+v3-base2         0.998-1.014  ACCETTATA 23
+v3-var           0.978-1.006  ACCETTATA 23
+v3-r-q8          0.256-0.277  ACCETTATA 23
+v3-r-ours        1.032-1.061  ACCETTATA 23
+v3-r-mx          1.370-1.403  RIFIUTATA 23
+v3-r-mxq8        1.428-1.458  RIFIUTATA 23
+v3-ctrl          1.996-2.107  RIFIUTATA 23
+
+Robustezza 2: due meta' disgiunte del corpus, 100 divisioni a caso (200 mezzi corpus, 9 divisioni di taratura ciascuno): verdetti
+v3-base1         ACCETTATA 200
+v3-base2         ACCETTATA 200
+v3-var           ACCETTATA 200
+v3-r-q8          ACCETTATA 200
+v3-r-ours        ACCETTATA 180, INDECISA 3, RIFIUTATA 17
+v3-r-mx          RIFIUTATA 200
+v3-r-mxq8        RIFIUTATA 200
+v3-ctrl          RIFIUTATA 200
+
+tube-verdict OK

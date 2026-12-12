@@ -56,8 +56,8 @@ REF, BASE = argv[0], argv[1]
 os.makedirs(cdir, exist_ok=True)
 rec = np.dtype([('pos', '<i4'), ('tok', '<i4'), ('lp', '<f2', (V,))])
 names = sorted(os.path.basename(f)[:-4] for f in glob.glob(f"{root}/{REF}/*.bin"))
-if not names and os.path.exists(f"{cdir}/{REF}__{REF}.npz"):      # dump cancellati: i nomi delle finestre dalla cache
-    names = sorted(np.load(f"{cdir}/{REF}__{REF}.npz").files)
+if os.path.exists(f"{cdir}/{REF}__{REF}.npz"):      # cache del riferimento presente: i nomi delle finestre vengono da li'
+    names = sorted(np.load(f"{cdir}/{REF}__{REF}.npz").files)   # (dump cancellati, o riferimento rieseguito su meno finestre)
 
 def cache(model):
     """per finestra: KL(REF||model) per posizione (per REF: entropia). Calcolata una volta dai dump."""
