@@ -532,10 +532,231 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
     if (!(threadIdx.x & 31)) out[pair * M + row] = DOWN ? a : silu(a) * b;
 }
 
+/* Decode rows (one token, or the two or three rows of an MTP cycle) of the
+ * routed experts on gfx1151. moe_mv and moe_mv_reuse give every lane four
+ * values per step, so a wave issues six small dependent loads per four weights
+ * and the kernel is bound by load latency, not by bytes. Here a lane owns a
+ * whole run of the quantized layout per step, loaded with one header read, and
+ * the Q8_0 shared expert reads four bytes per lane like matvec_q8. The element
+ * order inside a row differs from moe_mv, so sums differ in the last bits.
+ *
+ * As in moe_mv_reuse, weights are decoded once per cycle: the block of the
+ * first token that selects an expert serves every token that selects it, and
+ * the block of token 0 serves the shared expert for all of them. pairs[t] is
+ * the output slot of token t, or -1; false means an earlier block owns it. */
+template<unsigned NT>
+__device__ __forceinline__ bool moe_run_pairs(int *pairs, int &e, const int *selected,
+        unsigned slot, unsigned token, unsigned NE, unsigned NS) {
+    const unsigned stride = NS + 1;
+    #pragma unroll
+    for (unsigned t = 0; t < NT; t++) pairs[t] = -1;
+    if (slot == NS) {
+        e = -1;
+        if (token) return false;
+        #pragma unroll
+        for (unsigned t = 0; t < NT; t++) pairs[t] = t * stride + NS;
+        return true;
+    }
+    e = selected[token * NS + slot];
+    pairs[token] = token * stride + slot;
+    if (e < 0 || (unsigned)e >= NE) return true;
+    for (unsigned t = 0; t < token; t++)
+        for (unsigned s = 0; s < NS; s++) if (selected[t * NS + s] == e) return false;
+    for (unsigned t = token + 1; t < NT; t++)
+        for (unsigned s = 0; s < NS; s++) if (selected[t * NS + s] == e) { pairs[t] = t * stride + s; break; }
+    return true;
+}
+
+__device__ __forceinline__ float moe_q8_part(const char *row, unsigned i, float4 v) {
+    const char *b = row + (i / 32) * 34;
+    const uint16_t *q = (const uint16_t *)(b + 2 + i % 32);
+    const unsigned q01 = q[0], q23 = q[1];
+    float part = (float)(int8_t)q01 * v.x;
+    part += (float)(int8_t)(q01 >> 8) * v.y;
+    part += (float)(int8_t)q23 * v.z;
+    part += (float)(int8_t)(q23 >> 8) * v.w;
+    return part * __half2float(*(const __half *)b);
+}
+
+
+/* Q4_K decode rows. A u32 of qs holds 8 values: its low nibbles are bytes
+ * k..k+3 of one 32-value sub-block, its high nibbles the same bytes of the
+ * next one, so a lane step reads one 16-byte block header (d, dmin and the
+ * packed 6-bit scales and minima), one u32 and two float4 of x. */
+struct q4k_unit { float scale[2], offset[2]; unsigned qs; };
+
+__device__ __forceinline__ q4k_unit q4k_load_unit(const char *row, unsigned unit) {
+    const cuda_block_q4_K *blk = (const cuda_block_q4_K *)row + unit / 32;
+    const unsigned ub = unit % 32, half = ub / 8, k = (ub % 8) * 4;
+    uint64_t lo, hi;
+    __builtin_memcpy(&lo, blk, 8);
+    __builtin_memcpy(&hi, (const char *)blk + 8, 8);
+    q4k_unit u;
+    __builtin_memcpy(&u.qs, blk->qs + half * 32 + k, 4);
+    const float d = qwen_f16_to_f32((uint16_t)lo), dm = qwen_f16_to_f32((uint16_t)(lo >> 16));
+    /* scales[i] is byte 4 + i of the header */
+#define Q4K_SC(i) ((unsigned)(((i) < 4 ? lo >> (8 * ((i) + 4)) : hi >> (8 * ((i) - 4))) & 255))
+    #pragma unroll
+    for (unsigned n = 0; n < 2; n++) {
+        const unsigned g = 2 * half + n;
+        unsigned sc, mn;
+        if (g < 4) { sc = Q4K_SC(g) & 63; mn = Q4K_SC(g + 4) & 63; }
+        else {
+            sc = (Q4K_SC(g + 4) & 15) | ((Q4K_SC(g - 4) >> 6) << 4);
+            mn = (Q4K_SC(g + 4) >> 4) | ((Q4K_SC(g) >> 6) << 4);
+        }
+        u.scale[n] = d * sc;
+        u.offset[n] = dm * mn;
+    }
+#undef Q4K_SC
+    return u;
+}
+
+/* Dot of the 8 values of a unit with x[base .. base+3] and x[base+32 .. base+35]. */
+__device__ __forceinline__ float q4k_unit_dot(const q4k_unit &u, const float *xb) {
+    const float4 x0 = *(const float4 *)xb, x1 = *(const float4 *)(xb + 32);
+    float acc = (u.scale[0] * (u.qs & 15) - u.offset[0]) * x0.x;
+    acc += (u.scale[0] * ((u.qs >> 8) & 15) - u.offset[0]) * x0.y;
+    acc += (u.scale[0] * ((u.qs >> 16) & 15) - u.offset[0]) * x0.z;
+    acc += (u.scale[0] * ((u.qs >> 24) & 15) - u.offset[0]) * x0.w;
+    acc += (u.scale[1] * ((u.qs >> 4) & 15) - u.offset[1]) * x1.x;
+    acc += (u.scale[1] * ((u.qs >> 12) & 15) - u.offset[1]) * x1.y;
+    acc += (u.scale[1] * ((u.qs >> 20) & 15) - u.offset[1]) * x1.z;
+    acc += (u.scale[1] * (u.qs >> 28) - u.offset[1]) * x1.w;
+    return acc;
+}
+
+/* Position in a row of the first value of a unit. */
+__device__ __forceinline__ unsigned q4k_unit_base(unsigned unit) {
+    const unsigned ub = unit % 32;
+    return (unit / 32) * 256 + (ub / 8) * 64 + (ub % 8) * 4;
+}
+
+/* Q4_K gate and up: one wave per output row, K/8 units per row and weight.
+ * Each step is written in two phases, the unit loads and then the products:
+ * on gfx1151 that form runs the Qwen4-35B decode launch in 54 us against 61
+ * for the single-phase loop (STEPS > 1 was slower: 63 and 66 us). */
+template<unsigned NT, unsigned STEPS = 1>
+__global__ void moe_mv_run_q4k(float *out, const float *x, const int *selected,
+        const char *w0, const char *w1, const char *sh0, const char *sh1,
+        unsigned NE, unsigned NS, unsigned K, unsigned M, uint64_t rb, uint64_t srb) {
+    const unsigned lane = threadIdx.x & 31, slot = blockIdx.y % (NS + 1), token = blockIdx.y / (NS + 1);
+    const unsigned row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int pairs[NT], e;
+    if (!moe_run_pairs<NT>(pairs, e, selected, slot, token, NE, NS) || row >= M) return;
+    float a[NT] = {}, b[NT] = {};
+    if (slot == NS) {
+        for (unsigned i = lane * 4; i < K; i += 128) {
+            #pragma unroll
+            for (unsigned t = 0; t < NT; t++) {
+                const float4 v = *(const float4 *)(x + (uint64_t)t * K + i);
+                a[t] += moe_q8_part(sh0 + (uint64_t)row * srb, i, v);
+                b[t] += moe_q8_part(sh1 + (uint64_t)row * srb, i, v);
+            }
+        }
+    } else if (e >= 0 && (unsigned)e < NE) {
+        const uint64_t off = ((uint64_t)e * M + row) * rb;
+        const unsigned units = K / 8;
+        for (unsigned unit = lane; unit < units; unit += 32 * STEPS) {
+            q4k_unit u0[STEPS], u1[STEPS];
+            #pragma unroll
+            for (unsigned s = 0; s < STEPS; s++) if (unit + 32 * s < units) {
+                u0[s] = q4k_load_unit(w0 + off, unit + 32 * s);
+                u1[s] = q4k_load_unit(w1 + off, unit + 32 * s);
+            }
+            #pragma unroll
+            for (unsigned s = 0; s < STEPS; s++) if (unit + 32 * s < units) {
+                const unsigned base = q4k_unit_base(unit + 32 * s);
+                #pragma unroll
+                for (unsigned t = 0; t < NT; t++) if (pairs[t] >= 0) {
+                    const float *xb = x + (uint64_t)t * K + base;
+                    a[t] += q4k_unit_dot(u0[s], xb);
+                    b[t] += q4k_unit_dot(u1[s], xb);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < NT; t++) if (pairs[t] >= 0) {
+        const float u = sum(a[t]), v = sum(b[t]);
+        if (!lane) out[(uint64_t)pairs[t] * M + row] = silu(u) * v;
+    }
+}
+
+/* Q4_K down: a wave owns four rows, K/8 units each, one row after the other
+ * (no division by the runtime unit count: 42.6 -> 33.7 us for the Qwen4-35B
+ * decode launch), with the same two-phase steps as gate and up. */
+template<unsigned NT, unsigned STEPS = 1>
+__global__ void moe_mv_run_q4k_down(float *out, const float *x, const int *selected,
+        const char *w0, const char *sh0,
+        unsigned NE, unsigned NS, unsigned K, unsigned M, uint64_t rb, uint64_t srb) {
+    const unsigned lane = threadIdx.x & 31, slot = blockIdx.y % (NS + 1), token = blockIdx.y / (NS + 1);
+    const unsigned row0 = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 4;
+    int pairs[NT], e;
+    if (!moe_run_pairs<NT>(pairs, e, selected, slot, token, NE, NS) || row0 >= M) return;
+    const float *xt[NT];
+    #pragma unroll
+    for (unsigned t = 0; t < NT; t++) xt[t] = x + (uint64_t)(pairs[t] >= 0 ? pairs[t] : 0) * K;
+    float a[NT][4] = {};
+    if (slot == NS) {
+        for (unsigned i = lane * 4; i < K; i += 128) {
+            #pragma unroll
+            for (unsigned t = 0; t < NT; t++) {
+                const float4 v = *(const float4 *)(xt[t] + i);
+                #pragma unroll
+                for (unsigned j = 0; j < 4; j++) if (row0 + j < M) a[t][j] += moe_q8_part(sh0 + (uint64_t)(row0 + j) * srb, i, v);
+            }
+        }
+    } else if (e >= 0 && (unsigned)e < NE) {
+        const char *r0 = w0 + ((uint64_t)e * M + row0) * rb;
+        const unsigned units = K / 8;
+        #pragma unroll
+        for (unsigned r = 0; r < 4; r++) if (row0 + r < M) {
+            for (unsigned unit = lane; unit < units; unit += 32 * STEPS) {
+                q4k_unit u[STEPS];
+                #pragma unroll
+                for (unsigned s = 0; s < STEPS; s++) if (unit + 32 * s < units) u[s] = q4k_load_unit(r0 + r * rb, unit + 32 * s);
+                #pragma unroll
+                for (unsigned s = 0; s < STEPS; s++) if (unit + 32 * s < units) {
+                    const unsigned base = q4k_unit_base(unit + 32 * s);
+                    #pragma unroll
+                    for (unsigned t = 0; t < NT; t++) if (pairs[t] >= 0) a[t][r] += q4k_unit_dot(u[s], xt[t] + base);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < NT; t++) if (pairs[t] >= 0) {
+        #pragma unroll
+        for (unsigned j = 0; j < 4; j++) if (row0 + j < M) {
+            const float v = sum(a[t][j]);
+            if (!lane) out[(uint64_t)pairs[t] * M + row0 + j] = v;
+        }
+    }
+}
+
 static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         const char *w0, const char *w1, const char *s0, const char *s1,
         unsigned type, unsigned st, unsigned NE, unsigned T, unsigned NS, unsigned K, unsigned M, bool down) {
     const uint64_t rb = expert_row_bytes(type, K), srb = row_bytes(st, K);
+    /* Q4_K rows of decode and MTP verification with a Q8_0 shared expert:
+     * one header read per lane step. DS4_QWEN4_MOE_GENERIC=1 keeps the
+     * generic rows (A/B and bisection). */
+    static const bool run_generic = getenv("DS4_QWEN4_MOE_GENERIC") != NULL;
+    if (ds4_rocm_is_gfx1151() && T <= 3 && st == 8 && type == 12 && !((uintptr_t)x&15) && !(K % 256) && !run_generic) {
+        if (!down) {
+            const dim3 runs((M+3)/4,(NS+1)*T);
+            if (T == 1) moe_mv_run_q4k<1><<<runs,128,0,0>>>(out,x,sel,w0,w1,s0,s1,NE,NS,K,M,rb,srb);
+            else if (T == 2) moe_mv_run_q4k<2><<<runs,128,0,0>>>(out,x,sel,w0,w1,s0,s1,NE,NS,K,M,rb,srb);
+            else moe_mv_run_q4k<3><<<runs,128,0,0>>>(out,x,sel,w0,w1,s0,s1,NE,NS,K,M,rb,srb);
+        } else {
+            const dim3 runs((M+15)/16,(NS+1)*T);
+            if (T == 1) moe_mv_run_q4k_down<1><<<runs,128,0,0>>>(out,x,sel,w0,s0,NE,NS,K,M,rb,srb);
+            else if (T == 2) moe_mv_run_q4k_down<2><<<runs,128,0,0>>>(out,x,sel,w0,s0,NE,NS,K,M,rb,srb);
+            else moe_mv_run_q4k_down<3><<<runs,128,0,0>>>(out,x,sel,w0,s0,NE,NS,K,M,rb,srb);
+        }
+        return launched();
+    }
     const dim3 grid((M + 3) / 4, NS + (st != UINT_MAX), T);
 #define QWEN_MOE_WIDTH(TYPE, BF16, DOWN_K, UP_K) \
     if (down) moe_mv<TYPE, true, BF16, DOWN_K><<<grid,128,0,0>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb); \
