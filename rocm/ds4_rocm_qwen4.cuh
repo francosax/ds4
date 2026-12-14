@@ -568,13 +568,15 @@ __device__ __forceinline__ bool moe_run_pairs(int *pairs, int &e, const int *sel
 }
 
 __device__ __forceinline__ float moe_q8_part(const char *row, unsigned i, float4 v) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
     const char *b = row + (i / 32) * 34;
     const uint16_t *q = (const uint16_t *)(b + 2 + i % 32);
     const unsigned q01 = q[0], q23 = q[1];
     float part = (float)(int8_t)q01 * v.x;
-    part += (float)(int8_t)(q01 >> 8) * v.y;
-    part += (float)(int8_t)q23 * v.z;
-    part += (float)(int8_t)(q23 >> 8) * v.w;
+    part = fmaf((float)(int8_t)(q01 >> 8), v.y, part);
+    part = fmaf((float)(int8_t)q23, v.z, part);
+    part = fmaf((float)(int8_t)(q23 >> 8), v.w, part);
     return part * __half2float(*(const __half *)b);
 }
 
@@ -614,15 +616,19 @@ __device__ __forceinline__ q4k_unit q4k_load_unit(const char *row, unsigned unit
 
 /* Dot of the 8 values of a unit with x[base .. base+3] and x[base+32 .. base+35]. */
 __device__ __forceinline__ float q4k_unit_dot(const q4k_unit &u, const float *xb) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
     const float4 x0 = *(const float4 *)xb, x1 = *(const float4 *)(xb + 32);
-    float acc = (u.scale[0] * (u.qs & 15) - u.offset[0]) * x0.x;
-    acc += (u.scale[0] * ((u.qs >> 8) & 15) - u.offset[0]) * x0.y;
-    acc += (u.scale[0] * ((u.qs >> 16) & 15) - u.offset[0]) * x0.z;
-    acc += (u.scale[0] * ((u.qs >> 24) & 15) - u.offset[0]) * x0.w;
-    acc += (u.scale[1] * ((u.qs >> 4) & 15) - u.offset[1]) * x1.x;
-    acc += (u.scale[1] * ((u.qs >> 12) & 15) - u.offset[1]) * x1.y;
-    acc += (u.scale[1] * ((u.qs >> 20) & 15) - u.offset[1]) * x1.z;
-    acc += (u.scale[1] * (u.qs >> 28) - u.offset[1]) * x1.w;
+#define Q4K_W(n, sh) fmaf(u.scale[n], (float)((u.qs >> (sh)) & 15), -u.offset[n])
+    float acc = Q4K_W(0, 0) * x0.x;
+    acc = fmaf(Q4K_W(0, 8), x0.y, acc);
+    acc = fmaf(Q4K_W(0, 16), x0.z, acc);
+    acc = fmaf(Q4K_W(0, 24), x0.w, acc);
+    acc = fmaf(Q4K_W(1, 4), x1.x, acc);
+    acc = fmaf(Q4K_W(1, 12), x1.y, acc);
+    acc = fmaf(Q4K_W(1, 20), x1.z, acc);
+    acc = fmaf(Q4K_W(1, 28), x1.w, acc);
+#undef Q4K_W
     return acc;
 }
 
@@ -640,6 +646,8 @@ template<unsigned NT, unsigned STEPS = 1>
 __global__ void moe_mv_run_q4k(float *out, const float *x, const int *selected,
         const char *w0, const char *w1, const char *sh0, const char *sh1,
         unsigned NE, unsigned NS, unsigned K, unsigned M, uint64_t rb, uint64_t srb) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
     const unsigned lane = threadIdx.x & 31, slot = blockIdx.y % (NS + 1), token = blockIdx.y / (NS + 1);
     const unsigned row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     int pairs[NT], e;
@@ -690,6 +698,8 @@ template<unsigned NT, unsigned STEPS = 1>
 __global__ void moe_mv_run_q4k_down(float *out, const float *x, const int *selected,
         const char *w0, const char *sh0,
         unsigned NE, unsigned NS, unsigned K, unsigned M, uint64_t rb, uint64_t srb) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
     const unsigned lane = threadIdx.x & 31, slot = blockIdx.y % (NS + 1), token = blockIdx.y / (NS + 1);
     const unsigned row0 = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 4;
     int pairs[NT], e;

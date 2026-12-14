@@ -4252,6 +4252,60 @@ static void bench_dispatch(arena_t *a) {
 /* four projections of one input, mixed weight types (q8_0, bf16, q4_0, f16) */
 /* Compare the two- and three-token verification projections with single
  * steps on the same backend. Odd row counts also exercise the last wave. */
+/* MTP verification runs the routed experts on two or three rows at once and
+ * single-token decode on one: every row must get the bits it gets alone, also
+ * when rows share an expert (one launch then serves all of them). */
+static void test_moe_rows_agree(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, uint32_t F, bool overlap) {
+    const uint32_t n_out = slots + 1u;
+    double *shadow;
+    const uint64_t gate_off = arena_q4_K(a, (uint64_t)NE * F, E, &shadow, 0.05f); free(shadow);
+    const uint64_t up_off = arena_q4_K(a, (uint64_t)NE * F, E, &shadow, 0.05f); free(shadow);
+    const uint64_t down_off = arena_q4_K(a, (uint64_t)NE * E, F, &shadow, 0.05f); free(shadow);
+    const uint64_t sg_off = arena_q8_0(a, F, E, &shadow, 0.05f); free(shadow);
+    const uint64_t su_off = arena_q8_0(a, F, E, &shadow, 0.05f); free(shadow);
+    const uint64_t sd_off = arena_q8_0(a, E, F, &shadow, 0.05f); free(shadow);
+    float *x = rand_vec(3u * E, 1.0f);
+    for (uint64_t i = 0; i < 3u * E; i++) x[i] *= i % 7u == 0u ? 8.0f : i % 7u == 1u ? 0.125f : 1.0f;
+    int32_t sel[3 * 16];
+    require_ok(slots <= 16u && NE >= 3u * slots && E % 256u == 0u && F % 256u == 0u, "rows-agree fixture");
+    for (uint32_t t = 0; t < 3u; t++) for (uint32_t s = 0; s < slots; s++)
+        sel[t * slots + s] = (int32_t)(overlap && s % 2u == 0u ? s : t * slots + s);   /* distinct within a token */
+    const uint64_t mid_row = (uint64_t)n_out * F, part_row = (uint64_t)n_out * E;
+    ds4_gpu_tensor *gx = upload(x, 3u * E), *gsel = ds4_gpu_tensor_alloc(sizeof(int32_t) * 3u * slots);
+    ds4_gpu_tensor *gmid = upload(NULL, 3u * mid_row), *gpart = upload(NULL, 3u * part_row);
+    require_ok(gsel && ds4_gpu_tensor_write(gsel, 0, sel, sizeof(int32_t) * 3u * slots), "rows-agree selection");
+    float *mid1 = malloc(3u * mid_row * sizeof(float)), *part1 = malloc(3u * part_row * sizeof(float));
+    require_ok(mid1 && part1, "rows-agree reference allocation");
+    for (uint32_t t = 0; t < 3u; t++) {
+        ds4_gpu_tensor *vx = ds4_gpu_tensor_view(gx, (uint64_t)t * E * sizeof(float), E * sizeof(float));
+        ds4_gpu_tensor *vs = ds4_gpu_tensor_view(gsel, (uint64_t)t * slots * sizeof(int32_t), slots * sizeof(int32_t));
+        require_ok(vx && vs && ds4_gpu_qwen4_moe_mid_tensor(gmid, vx, vs, a->base, a->size, gate_off, up_off, 12u,
+                       NE, 1, slots, E, F, sg_off, su_off, 8u), "single-row routed mid");
+        require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, vs, a->base, a->size, down_off, 12u,
+                       NE, 1, slots, F, E, sd_off, 8u), "single-row routed down");
+        float *m = download(gmid, mid_row), *q = download(gpart, part_row);
+        memcpy(mid1 + t * mid_row, m, mid_row * sizeof(float)); memcpy(part1 + t * part_row, q, part_row * sizeof(float));
+        free(m); free(q); ds4_gpu_tensor_free(vx); ds4_gpu_tensor_free(vs);
+    }
+    uint64_t bad = 0;
+    for (uint32_t T = 2; T <= 3u; T++) {
+        require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid, gx, gsel, a->base, a->size, gate_off, up_off, 12u,
+                       NE, T, slots, E, F, sg_off, su_off, 8u), "verification routed mid");
+        require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, a->base, a->size, down_off, 12u,
+                       NE, T, slots, F, E, sd_off, 8u), "verification routed down");
+        float *m = download(gmid, T * mid_row), *q = download(gpart, T * part_row);
+        uint64_t bm = 0, bp = 0; double dm = 0, dp = 0;
+        for (uint64_t i = 0; i < T * mid_row; i++) if (memcmp(m + i, mid1 + i, 4)) { bm++; if (fabs((double)m[i] - mid1[i]) > dm) dm = fabs((double)m[i] - mid1[i]); }
+        for (uint64_t i = 0; i < T * part_row; i++) if (memcmp(q + i, part1 + i, 4)) { bp++; if (fabs((double)q[i] - part1[i]) > dp) dp = fabs((double)q[i] - part1[i]); }
+        printf("  routed rows T=%u overlap=%d: mid %llu/%llu differ (max %.3g), down %llu/%llu differ (max %.3g)\n", T, overlap,
+               (unsigned long long)bm, (unsigned long long)(T * mid_row), dm, (unsigned long long)bp, (unsigned long long)(T * part_row), dp);
+        bad += bm + bp; free(m); free(q);
+    }
+    require_ok(bad == 0, "verification and single-row routed experts must agree");
+    free(mid1); free(part1); free(x);
+    ds4_gpu_tensor_free(gpart); ds4_gpu_tensor_free(gmid); ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gx);
+}
+
 static void test_verify_gemv(arena_t *a, uint32_t K, uint32_t M, uint32_t type) {
     double *shadow;
     const uint64_t off = type == 30 ? arena_bf16(a, (uint64_t)K * M, &shadow, 0.05f)
@@ -4814,6 +4868,8 @@ int main(void) {
     test_moe_types(&arena, 16, 10, 2560, 640, 2, 12u, 39u);
     /* Qwen4-35B widths with a Q8_0 shared expert: the unrolled Q4_K rows. */
     for (uint32_t T = 1; T <= 3; T++) test_moe_types(&arena, 8, 8, 2048, 512, T, 12u, 12u);
+    test_moe_rows_agree(&arena, 32, 8, 2048, 512, false);
+    test_moe_rows_agree(&arena, 32, 8, 2048, 512, true);
     test_moe_types(&arena, 16, 10, 2560, 640, 1, 16u, 10u);
     test_moe_types(&arena, 16, 10, 2560, 640, 37, 16u, 10u);
     test_moe_types(&arena, 8, 6, 256, 256, 9, 16u, 10u);
