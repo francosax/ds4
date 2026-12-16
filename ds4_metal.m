@@ -3965,13 +3965,13 @@ static const ds4_gpu_tensor *g_heads_once_tab;
 static NSUInteger g_heads_once_tab_off;
 static int g_heads_once_used;
 /* The reduce pipeline of one single-row decode call: the transforming reduce when armed and the shape is the V4.1
- * one (64 heads x 512, split 32); the arm is cleared either way. ds4_gpu_heads_once_bind binds the table. */
+ * one (64 heads or a 32-head TP shard, width 512, split 32). The arm is cleared either way. ds4_gpu_heads_once_bind binds the table. */
 static id<MTLComputePipelineState> ds4_gpu_heads_once_reduce(id<MTLComputePipelineState> plain, uint32_t nrows,
                                                              uint32_t head_dim, uint32_t nwg, int *transformed) {
     *transformed = 0;
     if (!g_heads_once_tab) return plain;
     const ds4_gpu_tensor *tab = g_heads_once_tab; g_heads_once_tab = NULL;
-    if (nrows != 64u || head_dim != 512u || nwg != 32u || !ds4_gpu_tensor_buffer(tab)) return plain;
+    if ((nrows != 64u && nrows != 32u) || head_dim != 512u || nwg != 32u || !ds4_gpu_tensor_buffer(tab)) return plain;
     id<MTLComputePipelineState> p = ds4_gpu_get_flash_attn_reduce_pipeline((int32_t)head_dim, (int32_t)nwg, true);
     if (!p) return plain;
     g_heads_once_tab = tab;   /* kept for the bind below, cleared by ds4_gpu_heads_once_bind */
@@ -42965,13 +42965,16 @@ int ds4_gpu_routed_moe_one_tensor(
                 g_parallel_ffn_mode == 2 &&
                 gate_type == DS4_METAL_TENSOR_IQ2_XXS &&
                 down_type == DS4_METAL_TENSOR_Q2_K &&
-                n_tokens == 1 && n_expert == 6 && n_total_expert == 256 &&
-                expert_in_dim == 4096 && expert_mid_dim == 2048 &&
-                out_dim == 4096 && gate_row_bytes == 1056 &&
-                gate_expert_bytes == 2162688 && down_row_bytes == 672 &&
-                down_expert_bytes == 2752512 &&
-                first_expert == 0 && n_bind_expert == n_total_expert &&
-                g_tp_split_rank == 0 && g_tp_split_world == 1 &&
+                n_tokens == 1 && n_expert == 6 &&
+                ((n_total_expert == 256 && expert_in_dim == 4096 && expert_mid_dim == 2048 &&
+                  out_dim == 4096 && gate_row_bytes == 1056 &&
+                  gate_expert_bytes == 2162688 && down_row_bytes == 672 &&
+                  down_expert_bytes == 2752512 && first_expert == 0 &&
+                  n_bind_expert == n_total_expert && g_tp_split_rank == 0 && g_tp_split_world == 1) ||
+                 (n_total_expert == 384 && expert_in_dim == 5120 && expert_mid_dim == 2304 &&
+                  out_dim == 5120 && gate_row_bytes == 1320 && gate_expert_bytes == 3041280 &&
+                  down_row_bytes == 756 && down_expert_bytes == 3870720 && g_tp_split_world == 2 &&
+                  n_bind_expert == 192 && first_expert == g_tp_split_rank * 192u)) &&
                 add_in == NULL && (force_resident || !g_ssd_streaming_mode) &&
                 !write_clamped_moe && fuse_pair_swiglu && direct_down_sum;
             const bool parallel_mxfp4_tp_route =
@@ -50876,7 +50879,7 @@ int ds4_gpu_dsv41_flash_attn_reduce_check(ds4_gpu_tensor *heads, const ds4_gpu_t
                                           int transform, const ds4_gpu_tensor *tab, bool compressed) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     const uint32_t dv = 512u, nwg = 32u;
-    if (!heads || !tmp || !nrows || nrows > 4096u || (transform && (!tab || nrows != 64u)) ||
+    if (!heads || !tmp || !nrows || nrows > 4096u || (transform && (!tab || (nrows != 32u && nrows != 64u))) ||
         ds4_gpu_tensor_bytes(heads) < (uint64_t)nrows * dv * sizeof(float) ||
         ds4_gpu_tensor_bytes(tmp) < (uint64_t)nrows * (dv * nwg + 2u * nwg) * sizeof(float)) return 0;
     @autoreleasepool {
