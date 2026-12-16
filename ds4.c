@@ -7637,16 +7637,17 @@ static void deepseek4_vision_weights_bind(
         ds4_deepseek4_vision_weights *w,
         const ds4_model *m) {
     const bool v41 = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41;
-    const char *revision = v41 ? "df42c109f1defefcbfcedbe7d905718a12266e40" :
-                                "e46e16bf6035c6f317eb2ac7458eb0362926d402";
     const uint32_t projection = v41 ? 5120u : 4096u;
     ds4_str arch = {0}, source_revision = {0}, variant = {0};
     if (!model_get_string(m, "general.architecture", &arch) ||
         !ds4_streq(arch, "deepseek4-vision")) {
         ds4_die("--vision file is not a DeepSeek V4 vision encoder GGUF");
     }
+    /* V4.1 has several released checkpoints; engine open pairs the sidecar
+     * with the language GGUF by source revision instead. */
     if (!model_get_string(m, "general.source.revision", &source_revision) ||
-        !ds4_streq(source_revision, revision) ||
+        (!v41 && !ds4_streq(source_revision,
+                            "e46e16bf6035c6f317eb2ac7458eb0362926d402")) ||
         !model_get_string(m, "deepseek4-vision.checkpoint_variant", &variant) ||
         !ds4_streq(variant, v41 ? "v4.1-flash" : "vision-exp")) {
         ds4_die("DeepSeek vision sidecar does not match the language checkpoint");
@@ -42632,7 +42633,12 @@ static bool ds41_moe_selected(ds41_gpu_graph *g, const ds4_model *m,
     bool shared_queued = false;
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     const bool balance_shared = shared_owner && ds41_balance_shared(g, l, 1);
-    if (shared_owner && (shared_here || balance_shared) &&
+    /* In streamed decode the main stream reads back the route, then the
+     * CPU loads the missing experts. Run the entire shared expert on its
+     * own stream so neither wait includes the shared projections. */
+    const bool overlap_ssd = g->streaming && g->scalar_decode && g->tp_world == 1 &&
+        !g->quality && !g->imatrix;
+    if ((overlap_ssd || (shared_owner && (shared_here || balance_shared))) &&
         l->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 &&
         l->ffn_up_shexp->type == DS4_TENSOR_Q8_0 &&
         l->ffn_down_shexp->type == DS4_TENSOR_Q8_0) {
@@ -42730,6 +42736,8 @@ static bool ds41_moe_selected(ds41_gpu_graph *g, const ds4_model *m,
 #endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     if (shared_queued && !ds4_gpu_dsv41_shared_join()) return false;
+    /* The side stream also did the down projection normally left to expand. */
+    g->shared_done = overlap_ssd && shared_queued && routed_ok;
 #elif defined(__APPLE__)
     if (concurrent) {
         if (!routed_ok) ds4_gpu_parallel_ffn_abort();
@@ -43128,8 +43136,15 @@ static bool ds41_attention_project_batch(ds41_gpu_graph *g, const ds4_model *m,
                                          const ds4_layer_weights *l, uint32_t count) {
     ds41_prefill_row *b = &g->batch;
     const uint32_t q_dim = DS4_N_HEAD / g->tp_world * DS4_N_HEAD_DIM;
-    if (!ds41_matmul_batch(b->qr, m, l->attn_q_a, b->norm, count, true) ||
-        !ds41_matmul_batch(b->kv, m, l->attn_kv, b->norm, count, true)) return false;
+    bool paired = false;
+#ifdef DS4_ROCM_BUILD
+    paired = count <= DS4_TP_BATCH_MAX_ROWS && l->attn_q_a->type == DS4_TENSOR_Q8_0 &&
+        l->attn_kv->type == DS4_TENSOR_Q8_0 &&
+        ds4_gpu_dsv41_q8_attention_pair_bf16(b->qr, b->kv, m->map, m->size,
+            l->attn_q_a->abs_offset, l->attn_kv->abs_offset, count, b->norm);
+#endif
+    if (!paired && (!ds41_matmul_batch(b->qr, m, l->attn_q_a, b->norm, count, true) ||
+                    !ds41_matmul_batch(b->kv, m, l->attn_kv, b->norm, count, true))) return false;
     /* both norms in one dispatch where the backend has it */
     if (!(count <= DS4_TP_BATCH_MAX_ROWS &&
           ds4_gpu_dsv41_norm_pair_rows(b->qr, b->qr, l->attn_q_a_norm->abs_offset, DS4_N_LORA_Q,
@@ -43851,22 +43866,36 @@ static bool ds41_stream_layers_fit(const ds4_weights *w, uint64_t reserve) {
  * routes take precedence over the rest of the prompt's popular experts. */
 static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
                              const ds4_layer_weights *l, uint32_t il, uint32_t count) {
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (!g->streaming || getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
+#if (defined(__APPLE__) || defined(DS4_ROCM_BUILD)) && !defined(DS4_NO_GPU)
+    if (!g->streaming) return true;
+#ifdef DS4_ROCM_BUILD
+    if (getenv("DS4_ROCM_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
+#else
+    if (getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
+#endif
     uint32_t target = ds4_gpu_stream_expert_cache_configured_count() / DS4_N_LAYER;
     if (target > DS4_N_EXPERT) target = DS4_N_EXPERT;
     if (!target) return true;
+    int32_t *copy = NULL;
+#ifdef DS4_ROCM_BUILD
+    /* Only the route IDs cross to the CPU. The weights stay on the GPU. */
+    const size_t bytes = (size_t)count * DS4_N_EXPERT_USED * sizeof(*copy);
+    copy = xmalloc(bytes);
+    const int32_t *selected = ds4_gpu_tensor_read(g->batch.selected, 0, copy, bytes) ? copy : NULL;
+#else
     const int32_t *selected = ds4_gpu_tensor_contents(g->batch.selected);
-    if (!selected) return false;
+#endif
+    if (!selected) { free(copy); return false; }
     uint32_t frequency[DS4_MAX_EXPERT] = {0};
     const uint32_t recent = count < 32u ? count : 32u;
     for (uint32_t t = 0; t < count; t++) {
         for (uint32_t j = 0; j < DS4_N_EXPERT_USED; j++) {
             const int32_t id = selected[t * DS4_N_EXPERT_USED + j];
-            if (id < 0 || (uint32_t)id >= DS4_N_EXPERT) return false;
+            if (id < 0 || (uint32_t)id >= DS4_N_EXPERT) { free(copy); return false; }
             frequency[id] += 1u + (t >= count - recent ? count * DS4_N_EXPERT_USED : 0u);
         }
     }
+    free(copy);
     int32_t experts[DS4_MAX_EXPERT];
     uint32_t priority[DS4_MAX_EXPERT], n = 0;
     while (n < target) {
@@ -43882,10 +43911,14 @@ static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
     }
     if (!n) return true;
     const ds4_gpu_stream_expert_table table = ds41_expert_table(m, l, il);
+#ifdef DS4_ROCM_BUILD
+    return ds4_gpu_stream_expert_cache_seed_experts(&table, experts, priority, n) != 0;
+#else
     if (!ds4_gpu_begin_commands()) return false;
     const bool ok = ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(&table, experts, priority, n) != 0;
     const bool ended = ds4_gpu_end_commands() != 0;
     return ended && ok;
+#endif
 #else
     (void)g; (void)m; (void)l; (void)il; (void)count;
     return true;
@@ -44378,15 +44411,15 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                         false, true, false, false, &prepare, 1);
 #endif
 #ifdef DS4_ROCM_BUILD
-            /* Keep full expert layers out of the static tensor cache. The
-             * two bounded layer slots are already reserved by admission. */
+            /* Fetch L+1 during L. The next slot is separate from the
+             * layer whose weights are about to be consumed. */
             if (ok) ok = metal_graph_stream_map_layer_decode(m, w, il);
             if (ok) {
-                const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(m,
-                    &w->layer[il], il,
-                    routed_expert_row_bytes(w->layer[il].ffn_gate_exps) * DS4_N_FF_EXP,
-                    routed_expert_row_bytes(w->layer[il].ffn_down_exps) * DS4_N_EMBD);
-                ok = ds4_gpu_stream_expert_cache_load_layer(&table) != 0;
+                const ds4_gpu_stream_expert_table table = ds41_expert_table(m, w->layer + il, il);
+                const bool more = il + 1u < (encoder_only ? 20u : DS4_N_LAYER);
+                ds4_gpu_stream_expert_table next;
+                if (more) next = ds41_expert_table(m, w->layer + il + 1u, il + 1u);
+                ok = ds4_gpu_stream_expert_cache_advance_layer(&table, more ? &next : NULL) != 0;
             }
 #else
             if (ok) ok = metal_graph_stream_map_layer(m, w, il);
@@ -74678,8 +74711,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
                                     DS4_DEEPSEEK4_IMAGE;
             e->vision_end_token = DS4_N_VOCAB +
                                   DS4_DEEPSEEK4_IMAGE_END;
-            if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41)
+            if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) {
+                ds4_str language = {0}, vision = {0};
+                if (!model_get_string(&e->model, "general.source.revision", &language) ||
+                    !model_get_string(&e->vision_model, "general.source.revision", &vision) ||
+                    !ds4_str_eq(language, vision)) {
+                    ds4_die("DeepSeek vision sidecar does not match the language checkpoint");
+                }
                 e->vision_start_token = e->vision_image_token = e->vision_end_token = 129264;
+            }
             e->vision_kind = DS4_VISION_DEEPSEEK4;
         }
         e->vision_ready = true;
